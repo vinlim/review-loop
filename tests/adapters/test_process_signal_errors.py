@@ -91,6 +91,42 @@ def test_the_leader_is_not_reaped_before_the_kill_so_its_group_id_cannot_be_recy
     assert seen and seen[0].startswith("Z"), "the exited leader must still hold its pid when the KILL goes out"
 
 
+def test_without_waitid_an_exited_leader_is_noticed_and_left_unreaped(monkeypatch):
+    monkeypatch.delattr(process_module.os, "waitid", raising=False)
+    leader = subprocess.Popen(["sh", "-c", "read line"], stdin=subprocess.PIPE, start_new_session=True)
+    try:
+        assert not process_module._leader_exited(leader)
+
+        leader.stdin.close()
+        deadline = time.monotonic() + 10
+        while not process_module._leader_exited(leader):
+            assert time.monotonic() < deadline, "the exited leader was never noticed"
+            time.sleep(0.05)
+
+        assert os.waitpid(leader.pid, 0)[0] == leader.pid, "only an unreaped child can still be waited for"
+    finally:
+        leader.kill()
+        leader.wait()
+
+
+def test_without_waitid_or_ps_the_leader_counts_as_running_so_the_group_gets_its_whole_grace(monkeypatch):
+    monkeypatch.delattr(process_module.os, "waitid", raising=False)
+    monkeypatch.setattr(process_module, "_process_listing", lambda: None)
+    leader = subprocess.Popen(["sh", "-c", "exit 0"], start_new_session=True)
+    try:
+        time.sleep(0.3)
+
+        assert not process_module._leader_exited(leader)
+    finally:
+        leader.wait()
+
+
+def test_a_leader_has_exited_once_it_is_a_zombie_or_gone_from_the_listing():
+    listing = "100 100 S\n101 101 RE\n102 102 Z\n"
+
+    assert [process_module._exited_in(listing, pid) for pid in (100, 101, 102, 103)] == [False, False, True, True]
+
+
 def test_an_interrupt_reports_a_member_that_refused_kill(tmp_path, monkeypatch, capsys):
     _kill_refused(monkeypatch)
     monkeypatch.setattr(process_module, "_live_members", lambda pgid: {4242})
