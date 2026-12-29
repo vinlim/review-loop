@@ -3,6 +3,7 @@
 import os
 import shutil
 from dataclasses import replace
+from pathlib import Path
 
 import pytest
 
@@ -10,6 +11,7 @@ from review_loop.adapters.git_cli import GitCli
 from review_loop.adapters.process import SubprocessRunner
 from review_loop.repositories import phases as phases_repo
 from review_loop.repositories import runs as runs_repo
+from review_loop.repositories import verification as verification_repo
 from review_loop.repositories.db import connect, migrate
 from review_loop.services.cleanup import clean_up
 from review_loop.services.phase_support import Deps
@@ -106,9 +108,9 @@ class Finished:
         assert self.git.worktree_exists(str(self.path)) and self.transcripts.sessions[str(self.path)] == {"sess-fix", "opened-by-hand"}
         assert self.recorded().extra["worktree_cleanup"] == {"status": "kept", "detail": result.detail}
 
-    def assert_removed(self, result):
+    def assert_removed(self, result, moved_aside=True):
         assert result.worktree == "removed", result
-        assert not self.path.exists() and list(self.path.parent.rglob("*")) == [self.path.parent / ".removing"]
+        assert not self.path.exists() and list(self.path.parent.rglob("*")) == ([self.path.parent / ".removing"] if moved_aside else [])
         assert "webapp-1004" not in sh(self.local, "git", "worktree", "list")
         assert self.transcripts.sessions[str(self.path)] == {"opened-by-hand"}
         assert self.recorded().extra["worktree_cleanup"] == {"status": "removed", "detail": result.detail}
@@ -292,6 +294,52 @@ def test_only_a_few_of_many_blind_spots_are_named(finished):
     finished.assert_kept(finished.clean_up(), "a change in config-0.py, config-1.py, config-2.py and 2 more")
 
 
+def test_a_change_that_is_only_staged_keeps_the_worktree(finished):
+    (finished.path / "notes.py").write_text("hours of work\n")
+    sh(finished.path, "git", "add", "notes.py")
+    (finished.path / "notes.py").unlink()
+
+    finished.assert_kept(finished.clean_up(), "staged changes review-loop did not make")
+
+    assert "discarded_fix_patches" not in finished.recorded().extra
+
+
+@pytest.mark.parametrize("fix", ["", "half a fix\n"])
+def test_notebook_output_that_a_filter_keeps_out_of_git_keeps_the_worktree(finished, fix):
+    sh(finished.local, "git", "config", "filter.strip.clean", "grep -v OUTPUT || true")
+    (finished.path / ".gitattributes").write_text("*.ipynb filter=strip\n")
+    (finished.path / "a.ipynb").write_text("cell\n")
+    finished.record(remote_head=finished.commit("a notebook"))
+    finished.push()
+    if fix:
+        (finished.path / "app.py").write_text(fix)
+    finished.record(loop_tree=finished.tree())
+    (finished.path / "a.ipynb").write_text("cell\nOUTPUT hours of compute\n")
+
+    finished.assert_kept(finished.clean_up(), "a patch would not hold the change in a.ipynb")
+
+
+def test_another_version_staged_beside_the_loops_fix_keeps_the_worktree(finished):
+    (finished.path / "app.py").write_text("a better version\n")
+    sh(finished.path, "git", "add", "app.py")
+    (finished.path / "app.py").write_text("half a fix\n")
+    finished.record(fix_tree=finished.tree())
+
+    finished.assert_kept(finished.clean_up(), "staged changes review-loop did not make")
+
+
+@pytest.mark.parametrize("status, expected", [("failed", "removed"), ("tree_changed", "kept")])
+def test_an_index_the_checks_left_staged_is_the_loops_own_unless_someone_edited_during_them(finished, status, expected):
+    """The checks stage what they verify, and a repair cut short leaves that beside its own newer files."""
+    (finished.path / "app.py").write_text("the first fix\n")
+    checked = finished.git.stage_all_and_tree_hash(str(finished.path))
+    verification_repo.add_result(finished.conn, finished.run.id, 1, 1, checked, [], status, "", "t")
+    (finished.path / "app.py").write_text("a repair, cut sh")
+    finished.record(fix_tree=finished.tree())
+
+    assert finished.clean_up().worktree == expected
+
+
 def test_a_folder_that_is_no_longer_a_worktree_is_kept(finished):
     (finished.path / ".git").unlink()
 
@@ -371,6 +419,40 @@ def test_a_teardown_script_the_pull_request_changed_is_never_run(finished):
     assert finished.process.calls == []
 
 
+@pytest.mark.parametrize("command", [["bash", "teardown.sh"], ["bash", "-e", "./teardown.sh"], ["docker", "compose", "-f", "teardown.sh", "down"]])
+def test_any_file_of_the_pull_request_the_command_names_is_checked(finished, command):
+    finished.configure(teardown=[command])
+    (finished.path / "teardown.sh").write_text("dropdb production\n")
+    finished.record(remote_head=finished.commit("add a teardown script"))
+    finished.push()
+
+    finished.assert_kept(finished.clean_up(), "its copy of teardown.sh differs from the base branch")
+
+    assert finished.process.calls == []
+
+
+def test_a_command_that_names_no_changed_file_runs_whatever_else_it_says(finished):
+    """`.` and a folder name every change under them, and `..` is outside, where git would refuse to look."""
+    finished.configure(teardown=[["make", "-C", ".", "scripts", "", "../drop.sh", "/opt/drop.sh"]])
+    finished.process.script(["make", "-C", ".", "scripts"])
+    (finished.path / "scripts" / "other.sh").write_text("echo\n")
+    finished.record(remote_head=finished.commit("change something else"))
+    finished.push()
+
+    finished.assert_removed(finished.clean_up())
+
+
+def test_a_teardown_that_removes_the_worktree_itself_is_not_reported_as_kept(finished):
+    finished.configure(teardown=[["bash", "/opt/teardown.sh"]])
+    finished.process.script(["bash", "/opt/teardown.sh"])
+    finished.process.on_run = lambda call: sh(finished.local, "git", "worktree", "remove", "--force", str(finished.path))
+
+    result = finished.clean_up()
+
+    assert result.detail == "its teardown command removed it"
+    finished.assert_removed(result, moved_aside=False)
+
+
 def test_a_worktree_that_stays_keeps_its_databases_too(finished):
     finished.configure(teardown=[["bash", "/opt/drop-databases.sh"]])
     (finished.path / "notes.txt").write_text("mine\n")
@@ -405,6 +487,64 @@ def test_an_edit_on_top_of_the_loops_fix_while_teardown_runs_keeps_the_worktree(
     assert "discarded_fix_patches" not in finished.recorded().extra
 
 
+# --- what lands while the cleanup runs ------------------------------------------------------------------------------
+
+def act_after(monkeypatch, method, act):
+    """Something happens in the moment after git has answered."""
+    real = getattr(GitCli, method)
+
+    def wrapped(self, *args, **options):
+        answer = real(self, *args, **options)
+        monkeypatch.setattr(GitCli, method, real)
+        act()
+        return answer
+
+    monkeypatch.setattr(GitCli, method, wrapped)
+
+
+@pytest.mark.parametrize("fix, moment", [("", "is_clean"), ("half a fix\n", "write_patch")])
+def test_a_file_saved_after_the_verdict_keeps_the_worktree(finished, monkeypatch, fix, moment):
+    if fix:
+        (finished.path / "app.py").write_text(fix)
+        finished.record(fix_tree=finished.tree())
+    act_after(monkeypatch, moment, lambda: (finished.path / "notes.txt").write_text("hours of work\n"))
+
+    finished.assert_kept(finished.clean_up(), "changed while it was being removed")
+
+    assert (finished.path / "notes.txt").read_text() == "hours of work\n"
+    finished.assert_kept(finished.clean_up(), "changes review-loop did not make")
+
+
+def test_a_worktree_that_cannot_be_moved_back_is_never_deleted_and_the_reason_says_where_it_is(finished, monkeypatch):
+    """An editor that makes the folder again each time it goes, with a file saved in the worktree just before."""
+    real = Path.rename
+
+    def made_again(self, target):
+        moved = real(self, target)
+        if self == finished.path:
+            (finished.path / ".idea").mkdir(parents=True)
+            (finished.path / ".idea" / "workspace.xml").write_text("x")
+        return moved
+
+    monkeypatch.setattr(Path, "rename", made_again)
+    act_after(monkeypatch, "is_clean", lambda: (finished.path / "notes.txt").write_text("hours of work\n"))
+    result = finished.clean_up()
+    monkeypatch.undo()
+    finished.clean_up()
+
+    [saved] = finished.path.parent.rglob("notes.txt")
+    assert result.worktree == "kept" and f"could not be moved back and is now at {saved.parent}" in result.detail
+    assert saved.read_text() == "hours of work\n" and (finished.path / ".idea" / "workspace.xml").exists()
+
+
+def test_a_file_saved_after_teardown_and_its_verdict_is_reported_with_the_databases_gone(finished, monkeypatch):
+    finished.configure(teardown=[["bash", "/opt/drop-databases.sh"]])
+    finished.process.script(["bash", "/opt/drop-databases.sh"])
+    finished.process.on_run = lambda call: act_after(monkeypatch, "is_clean", lambda: (finished.path / "notes.txt").write_text("mine\n"))
+
+    finished.assert_kept(finished.clean_up(), "changed while it was being removed; its teardown has already run")
+
+
 # --- leftovers and previews ---------------------------------------------------------------------------------------
 
 class Killed(BaseException):
@@ -434,6 +574,17 @@ def test_a_cleanup_killed_while_it_deletes_has_said_what_it_did_and_the_next_one
 
     assert result.worktree == "none" and list(finished.path.parent.rglob("*")) == [finished.path.parent / ".removing"]
     assert finished.recorded().extra["worktree_cleanup"] == {"status": "removed", "detail": ""}
+
+
+@pytest.mark.parametrize("edit, expected", [("", "removed"), ("notes.txt", "kept")])
+def test_a_worktree_whose_cleanup_was_killed_during_its_last_look_is_judged_again(finished, edit, expected):
+    if edit:
+        (finished.path / edit).write_text("hours of work\n")
+    finished.path.rename(f"{finished.path}.leaving")
+
+    result = finished.clean_up()
+
+    (finished.assert_removed if expected == "removed" else lambda kept: finished.assert_kept(kept, "changes review-loop did not make"))(result)
 
 
 def test_a_worktree_that_stays_still_loses_what_an_earlier_one_left_behind(finished):

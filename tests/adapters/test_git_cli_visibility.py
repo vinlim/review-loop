@@ -1,6 +1,7 @@
 """What `is_clean` and a tree can miss: cleanup deletes a worktree on their word, so every blind spot has to be known."""
 
 import os
+import subprocess
 
 import pytest
 
@@ -91,8 +92,91 @@ def test_a_submodule_nobody_initialised_holds_nothing(repo, worktree, git, tmp_p
 
     assert (fresh / "lib").is_dir() and git.blind_spots(str(fresh)) == []
 
+    (fresh / "lib" / "notes.txt").write_text("mine\n")
+
+    assert git.is_clean(str(fresh)) and git.blind_spots(str(fresh)) == ["lib"], "git looks no further than the folder"
+
 
 def test_a_clone_inside_the_worktree_is_a_blind_spot(worktree, git):
     make_repository(worktree / "tools" / "helper")
 
     assert git.blind_spots(str(worktree)) == ["tools/helper/"]
+
+
+def test_a_repository_made_in_a_folder_git_tracks_is_a_blind_spot(worktree, git):
+    (worktree / "src" / "tools").mkdir(parents=True)
+    (worktree / "src" / "tools" / "run.py").write_text("run\n")
+    save(worktree, "a folder")
+    sh(worktree / "src", "git", "init", "-q", "-b", "main")
+
+    assert git.is_clean(str(worktree)) and git.blind_spots(str(worktree)) == ["src/"]
+
+
+def test_an_overlooked_file_whose_name_cannot_be_looked_up_counts_as_there(worktree, git):
+    blob = sh(worktree, "git", "rev-parse", "HEAD:app.py")
+    subprocess.run(["git", "update-index", "--index-info"], cwd=worktree, input=f"100644 {blob}\t".encode() + b"caf\xe9.py\n", check=True)
+    subprocess.run(["git", "update-index", "--skip-worktree", "-z", "--stdin"], cwd=worktree, input=b"caf\xe9.py\0", check=True)
+
+    assert git.blind_spots(str(worktree)) == ["caf\ufffd.py"]
+
+
+def test_a_tree_holds_an_edit_made_in_the_second_the_index_was_written(worktree, git):
+    """Same size, same time: git then compares the content, but only while the index is no newer than the file."""
+    sh(worktree, "git", "config", "core.trustctime", "false")
+    index = worktree / sh(worktree, "git", "rev-parse", "--git-path", "index")
+    then = os.stat(worktree / "app.py").st_mtime_ns - 60 * 10**9
+    os.utime(worktree / "app.py", ns=(then, then))
+    sh(worktree, "git", "add", "app.py")
+    (worktree / "app.py").write_text("two\n")
+    os.utime(worktree / "app.py", ns=(then, then))
+    os.utime(index, ns=(then, then))
+
+    tree = git.working_tree_hash(str(worktree))
+
+    assert sh(worktree, "git", "show", f"{tree}:app.py") == "two"
+
+
+def stage(worktree, name, staged, left):
+    """Stage one version of a file and leave another in the folder, or none."""
+    (worktree / name).write_text(staged)
+    sh(worktree, "git", "add", name)
+    if left is None:
+        (worktree / name).unlink()
+    else:
+        (worktree / name).write_text(left)
+
+
+@pytest.mark.parametrize("name, left", [("app.py", "one\n"), ("notes.py", None)])
+def test_a_change_that_is_only_staged_is_missing_from_the_tree(worktree, git, name, left):
+    stage(worktree, name, "hours of work\n", left)
+    (worktree / "other.py").write_text("in the tree\n")
+
+    assert git.changes_missing_from(str(worktree), git.working_tree_hash(str(worktree))) == [name]
+
+
+def test_text_a_filter_takes_out_on_the_way_into_git_is_missing_from_the_tree(worktree, git):
+    sh(worktree, "git", "config", "filter.strip.clean", "grep -v OUTPUT || true")
+    (worktree / ".gitattributes").write_text("*.ipynb filter=strip\n")
+    (worktree / "a.ipynb").write_text("cell\n")
+    save(worktree, "a notebook")
+    (worktree / "a.ipynb").write_text("cell\nOUTPUT hours of compute\n")
+
+    assert git.changes_missing_from(str(worktree), git.working_tree_hash(str(worktree))) == ["a.ipynb"]
+
+
+def test_a_tree_misses_nothing_of_ordinary_edits(worktree, git):
+    (worktree / "docs").mkdir()
+    (worktree / "docs" / "a file.md").write_text("new\n")
+    sh(worktree, "git", "mv", "app.py", "main.py")
+    (worktree / ".gitignore").write_text("vendor/\nbuild/\n")
+
+    assert git.changes_missing_from(str(worktree), git.working_tree_hash(str(worktree))) == []
+
+
+def test_the_staged_tree_is_what_a_commit_would_hold_and_reading_it_changes_no_staging(worktree, git):
+    stage(worktree, "app.py", "staged\n", "later\n")
+    before = sh(worktree, "git", "status", "--porcelain")
+
+    tree = git.staged_tree_hash(str(worktree))
+
+    assert sh(worktree, "git", "show", f"{tree}:app.py") == "staged" and sh(worktree, "git", "status", "--porcelain") == before

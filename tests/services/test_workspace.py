@@ -322,3 +322,30 @@ def test_a_teardown_script_counts_as_a_registered_script(settings):
     repo = dataclasses.replace(repo, workspace=dataclasses.replace(repo.workspace, teardown=[["bash", ".claude/worktree-teardown.sh"]]))
 
     assert ".claude/worktree-teardown.sh" in registered_script_files(repo)
+
+
+def test_a_folder_that_is_not_a_worktree_pauses_with_its_files_as_they_are(settings, tmp_path):
+    """An editor can make the folder again after a cleanup removed the worktree."""
+    log, git, process, repo = make(settings, tmp_path)
+    left = repo.worktree_root / "webapp-1004" / "notes.txt"
+    left.parent.mkdir(parents=True)
+    left.write_text("mine\n")
+
+    result = prepare_workspace(run_for(), repo, git=git, process=process, state_dir=tmp_path / "state", base_env={"PATH": "/usr/bin"}, changed_paths=[])
+
+    assert result.error == WorkspaceProblem.FOREIGN and left.read_text() == "mine\n"
+    assert process.calls == [] and "worktree_add" not in [call[0] for call in git.calls]
+
+
+def test_a_change_the_patch_would_not_hold_pauses_instead_of_being_discarded_with_the_loops_fix(settings, tmp_path):
+    log, git, process, repo = make(settings, tmp_path)
+    path = str(repo.worktree_root / "webapp-1004")
+    git.worktrees.add(path)
+    git.branches[path], git.clean[path], git.working_trees[path] = "review-loop/pr-1004", False, "f" * 40
+    git.missing = ["notes.py"]
+
+    result = prepare_workspace(run_for(), repo, git=git, process=process, state_dir=tmp_path / "state", base_env={"PATH": "/usr/bin"},
+                               changed_paths=[], loop_tree="f" * 40, discarded_patch_path=tmp_path / "fix.patch")
+
+    assert result.error == WorkspaceProblem.DIRTY
+    assert not any(call[0] in ("write_patch", "stage_all", "reset_hard") for call in git.calls)

@@ -129,14 +129,15 @@ the only place some work exists:
 | the loop's own fix, cut short before its push | the fix is saved as a patch in the run directory, and the worktree is removed |
 | anything else, such as your edits, another branch, or verified commits with `push_verified_fixes` off | it is kept |
 
-The last lines of the run say which, and why a worktree was kept. `show <run-id>` repeats it. Files git
-ignores, such as `vendor/` or a local `.env`, are deleted with the worktree without being looked at. To
-use a saved patch, run `git apply <patch>` on the pull request's branch.
+The last lines of the run say which, and why a worktree was kept. `show <run-id>` repeats it, and says so
+if the worktree has gone since. Files git ignores, such as `vendor/` or a local `.env`, are deleted with
+the worktree without being looked at. To use a saved patch, run `git apply <patch>` on the pull request's
+branch.
 
-A worktree also stays when git cannot tell whether something in it changed: when it has an initialised
-submodule, another clone that git does not ignore, or files marked `--skip-worktree` or
-`--assume-unchanged`. If your prepare command initialises submodules, that is every worktree, and you
-remove them yourself as shown below. One you locked with `git worktree lock` stays too.
+A worktree also stays when git cannot tell whether something in it changed: when a submodule's folder has
+files in it, when there is another repository inside that git does not ignore, or when files are marked
+`--skip-worktree` or `--assume-unchanged`. If your prepare command initialises submodules, that is every
+worktree, and you remove them yourself as shown below. One you locked with `git worktree lock` stays too.
 
 The Claude Code transcripts of the run's sessions are deleted together with the worktree, for good. So is
 the test database, if you register a teardown command for it. Prompts, agent outputs, logs and the
@@ -163,12 +164,20 @@ env = { DB_DATABASE = "app_test_{pr}" }
 It runs in the worktree just before the worktree is removed, with the environment the prepare command
 gets, so this script can read the database name from `DB_DATABASE`. If it fails, the worktree is kept, the log
 is in the run directory, and the next `clean` tries again. So it has to succeed when there is nothing
-left to drop. When the script is a file in the repository, it runs only if the worktree's copy matches
-the base branch's; otherwise the worktree is kept. If someone changes a file while the command runs, the
-worktree is kept without its database, and the reason ends with `its teardown has already run`.
+left to drop. If someone changes a file while the command runs, the worktree is kept without its
+database, and the reason ends with `its teardown has already run`.
+
+When the command names a file in the repository, it runs only if the worktree's copy of that file matches
+the base branch's; otherwise the worktree is kept. review-loop does not look further than the names in
+the command. With `make teardown` it would run the pull request's `Makefile` unchecked, so name a script,
+or keep one outside the repository as above.
 
 To throw a kept worktree away, run `git worktree remove --force <path>` in your checkout. That skips the
 teardown command, so drop the database yourself.
+
+An editor that still has a removed worktree open can make its folder again. The next run of that pull
+request then pauses with `workspace_foreign` instead of touching those files. Move or delete the folder,
+then `resume`.
 
 review-loop never removes the `review-loop/pr-<n>` branches, Codex's session files, or a Claude
 transcript that no run recorded, which may be a session of your own.

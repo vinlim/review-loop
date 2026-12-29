@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import dataclasses
 import itertools
+import os
 import shutil
 from dataclasses import dataclass
 from enum import StrEnum
@@ -14,8 +15,9 @@ from pathlib import Path
 from review_loop.config.settings import RepositoryConfig
 from review_loop.repositories import phases as phases_repo
 from review_loop.repositories import runs as runs_repo
+from review_loop.repositories import verification as verification_repo
 from review_loop.services.phase_support import Deps, discarded_patch_path, next_log_path, project_env, record_discarded, remote_head
-from review_loop.services.workspace import local_branch, run_commands, save_as_patch, script_files, workspace_path
+from review_loop.services.workspace import local_branch, run_commands, save_as_patch, workspace_path
 from review_loop.types.protocols import Transcripts
 from review_loop.types.result import Err, Ok, Result
 from review_loop.types.run import Run
@@ -44,6 +46,9 @@ class UnfinishedFix:
     tree: str
 
 
+Verdict = Result[UnfinishedFix | None, str]
+
+
 def clean_up(deps: Deps, run: Run, dry_run: bool = False) -> Cleanup:
     """What git, a command or the disk refuses does not raise: the run is over either way, so the reason is recorded on it and
     returned. A worktree that stays keeps its transcripts. `dry_run` reaches the same verdict and changes nothing."""
@@ -53,6 +58,8 @@ def clean_up(deps: Deps, run: Run, dry_run: bool = False) -> Cleanup:
     other = runs_repo.find_active_run(deps.conn, run.repo, run.pr_number)
     if other is not None and other.id != run.id:
         return Cleanup(path, WorktreeFate.KEPT, f"run {other.id} can still resume in it")
+    if not dry_run:
+        deps.git.worktree_recover(path)
     cleanup = _give_back(deps, run, path, dry_run) if has_worktree(deps, path) else Cleanup(path)
     if not dry_run:
         _record(deps, run, cleanup)  # first, because deleting a folder is slow enough to be interrupted
@@ -86,24 +93,37 @@ def _give_back(deps: Deps, run: Run, path: str, dry_run: bool) -> Cleanup:
     repo_config = deps.settings.repositories.get(run.repo)
     if repo_config is None:
         return Cleanup(path, WorktreeFate.KEPT, f"{run.repo} is no longer registered")
+    verdict = _judge(deps, run, repo_config, path)
+    if verdict.ok and dry_run:
+        return Cleanup(path, WorktreeFate.REMOVED, "unpushed changes would be saved as a patch" if verdict.value else "")
+    if verdict.ok and repo_config.workspace.teardown:
+        return _tear_down_and_take_out(deps, run, repo_config, path)
+    return _take_out(deps, run, repo_config, path, verdict)
+
+
+def _take_out(deps: Deps, run: Run, repo_config: RepositoryConfig, path: str, verdict: Verdict) -> Cleanup:
+    """Judged once more where the folder has moved to, because a person can save a file while git answers or the patch is written."""
+    if not verdict.ok:
+        return Cleanup(path, WorktreeFate.KEPT, verdict.error)
     try:
-        verdict = _judge(deps, run, repo_config, path)
-        if verdict.ok and repo_config.workspace.teardown and not dry_run:
-            verdict = _tear_down_and_judge_again(deps, run, repo_config, path)
-        if not verdict.ok:
-            return Cleanup(path, WorktreeFate.KEPT, verdict.error)
-        if dry_run:
-            return Cleanup(path, WorktreeFate.REMOVED, "unpushed changes would be saved as a patch" if verdict.value else "")
         detail = f"unpushed changes saved as {_save(deps, run, path, verdict.value)}" if verdict.value else ""
-        deps.git.worktree_remove(str(repo_config.local_path), path, str(_free_place_aside(path)))
+        deps.git.worktree_remove(str(repo_config.local_path), path, str(_free_place_aside(path)),
+                                 unchanged=lambda moved: _judge(deps, run, repo_config, moved) == verdict)
     except (RuntimeError, OSError) as error:
-        return Cleanup(path, WorktreeFate.KEPT, " ".join(str(error).split()))
+        return Cleanup(path, WorktreeFate.KEPT, _one_line(error))
     return Cleanup(path, WorktreeFate.REMOVED, detail)
 
 
-def _judge(deps: Deps, run: Run, repo_config: RepositoryConfig, path: str) -> Result[UnfinishedFix | None, str]:
+def _judge(deps: Deps, run: Run, repo_config: RepositoryConfig, path: str) -> Verdict:
     """Ok when the pull request already has everything in the worktree, or when the rest is the loop's own unfinished fix, which
-    comes back to be saved. Err says why the worktree has to stay."""
+    comes back to be saved. Err says why the worktree has to stay, and what git cannot answer is a reason too."""
+    try:
+        return _what_would_be_lost(deps, run, repo_config, path)
+    except (RuntimeError, OSError) as error:
+        return Err(_one_line(error))
+
+
+def _what_would_be_lost(deps: Deps, run: Run, repo_config: RepositoryConfig, path: str) -> Verdict:
     if not deps.git.worktree_exists(path):
         return Err("it is no longer a git worktree, so review-loop cannot tell what it holds")
     if deps.git.worktree_locked(path):
@@ -112,10 +132,9 @@ def _judge(deps: Deps, run: Run, repo_config: RepositoryConfig, path: str) -> Re
     if branch != local_branch(run.pr_number):
         return Err(f"{branch} is checked out there, not the branch review-loop made")
     if unseen := deps.git.blind_spots(path):
-        more = f" and {len(unseen) - 3} more" if len(unseen) > 3 else ""
-        return Err(f"git would not report a change in {', '.join(unseen[:3])}{more}")
+        return Err(f"git would not report a change in {_a_few(unseen)}")
     if changed := _changed_teardown_scripts(deps, run, repo_config, path):
-        return Err(f"its copy of {', '.join(changed)} differs from the base branch, and teardown would run it")
+        return Err(f"its copy of {_a_few(changed)} differs from the base branch, and teardown names it")
     head = deps.git.head_sha(path)
     shared = _shared_commit(deps, run, repo_config, path, head)
     if shared == head and deps.git.is_clean(path):
@@ -123,10 +142,22 @@ def _judge(deps: Deps, run: Run, repo_config: RepositoryConfig, path: str) -> Re
     history = runs_repo.list_runs_of_pull(deps.conn, run.repo, run.pr_number)
     if shared != head and any(past.extra.get("unpushed_commits") for past in history):
         return Err("it holds verified commits that were not pushed")
-    tree = deps.git.working_tree_hash(path)
-    if tree not in {past.extra.get(key) for past in history for key in ("loop_tree", "fix_tree")}:
+    tree, own_trees = deps.git.working_tree_hash(path), _trees_the_loop_left(deps, history)
+    if tree not in own_trees:
         return Err("it holds changes review-loop did not make")
+    if deps.git.staged_tree_hash(path) not in own_trees | {deps.git.commit_tree(path, head)}:
+        return Err("it holds staged changes review-loop did not make")
+    if missing := deps.git.changes_missing_from(path, tree):
+        return Err(f"a patch would not hold the change in {_a_few(missing)}")
     return Ok(UnfinishedFix(shared, tree)) if shared else Err("git cannot tell where its unpushed changes start")
+
+
+def _trees_the_loop_left(deps: Deps, history: list[Run]) -> set[str]:
+    """What the author or the checks left in the worktree, staged or not. A tree that changed under the checks holds an edit
+    someone else made."""
+    checked = [result for past in history for result in verification_repo.list_results(deps.conn, past.id)]
+    return ({past.extra[key] for past in history for key in ("loop_tree", "fix_tree") if past.extra.get(key)}
+            | {result["tree_hash"] for result in checked if result["status"] != "tree_changed"})
 
 
 def _shared_commit(deps: Deps, run: Run, repo_config: RepositoryConfig, path: str, head: str) -> str:
@@ -146,21 +177,29 @@ def _shared_commit(deps: Deps, run: Run, repo_config: RepositoryConfig, path: st
 
 
 def _changed_teardown_scripts(deps: Deps, run: Run, repo_config: RepositoryConfig, path: str) -> list[str]:
-    """A script in the checkout is only as trusted as the base branch's copy. One given by absolute path is not the pull request's."""
-    scripts = sorted(name for name in script_files(repo_config.workspace.teardown) if not Path(name).is_absolute())
-    return deps.git.paths_differing_from(path, run.merge_base_sha, scripts) if scripts else []
+    """A file in the checkout that the commands name, as a script or an option's value, is only as trusted as the base branch's
+    copy. One outside the checkout is not the pull request's."""
+    named = {os.path.normpath(argument) for command in repo_config.workspace.teardown for argument in command}
+    inside = sorted(name for name in named if name != "." and not name.startswith(("/", "..")))
+    differing = deps.git.paths_differing_from(path, run.merge_base_sha, inside) if inside else []
+    return [name for name in differing if name in named]
 
 
-def _tear_down_and_judge_again(deps: Deps, run: Run, repo_config: RepositoryConfig, path: str) -> Result[UnfinishedFix | None, str]:
+def _tear_down_and_take_out(deps: Deps, run: Run, repo_config: RepositoryConfig, path: str) -> Cleanup:
     """The commands can need the worktree to find what to drop, so they run while it exists, and a failure keeps it for the next
     try. They can also take minutes, in which someone can save a file, so only a verdict given after them counts."""
-    done, log = run_commands(repo_config.workspace.teardown, deps.process, path, project_env(deps, repo_config, run), TEARDOWN_TIMEOUT_SECONDS)
-    log_path = next_log_path(deps, run, "teardown")
-    log_path.write_text(log)
+    try:
+        done, log = run_commands(repo_config.workspace.teardown, deps.process, path, project_env(deps, repo_config, run), TEARDOWN_TIMEOUT_SECONDS)
+        log_path = next_log_path(deps, run, "teardown")
+        log_path.write_text(log)
+    except OSError as error:
+        return Cleanup(path, WorktreeFate.KEPT, f"its teardown failed: {_one_line(error)}")
     if not done:
-        return Err(f"its teardown failed; the log is {log_path}")
-    verdict = _judge(deps, run, repo_config, path)
-    return verdict if verdict.ok else Err(f"{verdict.error}; its teardown has already run")
+        return Cleanup(path, WorktreeFate.KEPT, f"its teardown failed; the log is {log_path}")
+    if not has_worktree(deps, path):
+        return Cleanup(path, WorktreeFate.REMOVED, "its teardown command removed it")
+    cleanup = _take_out(deps, run, repo_config, path, _judge(deps, run, repo_config, path))
+    return _with_note(cleanup, "its teardown has already run") if cleanup.worktree == WorktreeFate.KEPT else cleanup
 
 
 def _save(deps: Deps, run: Run, path: str, fix: UnfinishedFix) -> Path:
@@ -195,6 +234,14 @@ def _delete_what_moved_aside(cleanup: Cleanup) -> Cleanup:
     aside = _aside(cleanup.path)
     shutil.rmtree(aside, ignore_errors=True)
     return _with_note(cleanup, f"some files could not be deleted and are now in {aside}") if aside.exists() else cleanup
+
+
+def _one_line(error: Exception) -> str:
+    return " ".join(str(error).split())
+
+
+def _a_few(names: list[str]) -> str:
+    return ", ".join(names[:3]) + (f" and {len(names) - 3} more" if len(names) > 3 else "")
 
 
 def _with_note(cleanup: Cleanup, note: str) -> Cleanup:

@@ -60,7 +60,8 @@ def prepare_workspace(run: Run, repo: RepositoryConfig, *, git: GitClient, proce
         if git.current_branch(path) != branch:
             return Err(WorkspaceProblem.FOREIGN)
         if not git.is_clean(path):
-            if not loop_tree or discarded_patch_path is None or git.working_tree_hash(path) != loop_tree:
+            if (not loop_tree or discarded_patch_path is None or git.working_tree_hash(path) != loop_tree
+                    or git.changes_missing_from(path, loop_tree)):
                 return Err(WorkspaceProblem.DIRTY)
             save_as_patch(git, path, git.head_sha(path), loop_tree, discarded_patch_path, on_discard)
             git.stage_all_and_tree_hash(path)  # staged, the fix's new files are removed by the reset as well
@@ -68,6 +69,8 @@ def prepare_workspace(run: Run, repo: RepositoryConfig, *, git: GitClient, proce
         elif git.head_sha(path) != run.head_sha and not _owned_commit(git, path, run.head_sha, own_heads, loop_tree):
             return Err(WorkspaceProblem.UNEXPECTED_COMMIT)
         git.reset_hard(path, run.head_sha)
+    elif Path(path).is_dir() and any(Path(path).iterdir()):  # an editor can make the folder again after a cleanup removed it
+        return Err(WorkspaceProblem.FOREIGN)
     else:
         git.worktree_add(str(repo.local_path), path, branch, run.head_sha)
     git.set_worktree_push_url(path, "origin", "DISABLED")
@@ -134,8 +137,4 @@ def registered_script_files(repo: RepositoryConfig) -> set[str]:
                 + list(repo.verification.fallback) + list(repo.verification.format))
     for extra in repo.workspace.prepare_when_paths_match.values():
         commands.extend(extra)
-    return script_files(commands)
-
-
-def script_files(commands: list[list[str]]) -> set[str]:
     return {argument for command in commands for argument in command[:2] if "/" in argument}

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Collection
+from collections.abc import Callable, Collection
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Protocol
@@ -44,8 +44,11 @@ class GitClient(Protocol):
     def worktree_add(self, repo_path: str, path: str, branch: str, start_point: str) -> None: ...
 
     # Takes the worktree out of git and moves its folder to `aside`, whole, for the caller to delete. The branch stays.
-    # Raises, with everything back in place, when git refuses.
-    def worktree_remove(self, repo_path: str, path: str, aside: str) -> None: ...
+    # `unchanged` is asked about the folder on its way there. Raises, with everything back in place, when it says no or git refuses.
+    def worktree_remove(self, repo_path: str, path: str, aside: str, unchanged: Callable[[str], bool]) -> None: ...
+
+    # Puts a worktree back whose removal was killed before that question was answered.
+    def worktree_recover(self, path: str) -> None: ...
 
     # Whether a person ran `git worktree lock` on it, after which git refuses to remove it.
     def worktree_locked(self, path: str) -> bool: ...
@@ -81,6 +84,12 @@ class GitClient(Protocol):
 
     # The tree `stage_all_and_tree_hash` would write, computed in a scratch index so the worktree's own index is untouched.
     def working_tree_hash(self, path: str) -> str: ...
+
+    # The tree of what is staged now.
+    def staged_tree_hash(self, path: str) -> str: ...
+
+    # Files that differ from HEAD in a way `tree`, a hash of the working tree, does not hold.
+    def changes_missing_from(self, path: str, tree: str) -> list[str]: ...
 
     def commit(self, path: str, message: str) -> str: ...
 

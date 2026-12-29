@@ -10,6 +10,7 @@ import pytest
 from review_loop.adapters.git_cli import GitCli
 from review_loop.adapters.process import SubprocessRunner
 from review_loop.types.protocols import CompletedRun
+from tests.adapters.test_git_cli import repo, sh  # noqa: F401 - `repo` is a fixture
 
 
 def test_the_written_patch_applied_to_the_reset_worktree_reproduces_the_discarded_tree(tmp_path):
@@ -62,3 +63,24 @@ def test_a_patch_the_disk_had_no_room_for_is_an_error_and_leaves_no_half_of_one(
         GitCli(FullDisk(), env={}).write_patch(str(tmp_path), "base", "tree", str(patch))
 
     assert not patch.exists()
+
+
+@pytest.mark.parametrize("setting", ["diff.context=0", "diff.submodule=log", "diff.ignoreSubmodules=all", "diff.noprefix=true", "diff.renames=copies"])
+def test_a_persons_diff_settings_do_not_change_the_patch(repo, tmp_path, setting):  # noqa: F811
+    (repo / "app.py").write_text("".join(f"line {number}\n" for number in range(9)))
+    sh(repo, "git", "add", "-A")
+    sh(repo, "git", "update-index", "--add", "--cacheinfo", f"160000,{'a' * 40},lib")
+    sh(repo, "git", "-c", "user.name=Dev", "-c", "user.email=d@example.com", "commit", "-q", "-m", "a file and a submodule")
+    head = sh(repo, "git", "rev-parse", "HEAD")
+    sh(repo, "git", "config", *setting.split("="))
+    (repo / "app.py").write_text("".join(f"line {number}\n" for number in range(9) if number != 4))
+    (repo / "copy.py").write_text("".join(f"line {number}\n" for number in range(9)))
+    sh(repo, "git", "rm", "-q", "--cached", "lib")
+    git, patch = GitCli(SubprocessRunner(), env={"PATH": os.environ["PATH"]}), tmp_path / "fix.patch"
+    tree = git.working_tree_hash(str(repo))
+
+    git.write_patch(str(repo), head, tree, str(patch))
+
+    sh(repo, "git", "read-tree", "HEAD")
+    sh(repo, "git", "apply", "--cached", str(patch))
+    assert sh(repo, "git", "write-tree") == tree

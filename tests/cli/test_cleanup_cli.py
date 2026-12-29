@@ -1,9 +1,11 @@
 """A finished run gives its worktree back whichever command finished it, and says where the worktree went."""
 
 import sqlite3
+from pathlib import Path
 
 import pytest
 
+from review_loop.cli import main as cli_main
 from review_loop.cli.main import main
 from review_loop.repositories import runs as runs_repo
 from review_loop.services import run_control
@@ -64,6 +66,7 @@ def test_a_run_that_pauses_keeps_its_worktree_for_the_resume(settings, capsys):
 def test_a_worktree_that_has_to_stay_leaves_the_runs_outcome_and_exit_code_alone(settings, capsys):
     box = drivable(settings)
     box.git.refuse_removal = "fatal: cannot remove a locked working tree"
+    Path(worktree(settings)).mkdir(parents=True)
 
     assert main(["start", URL, "--no-preflight"], container=box) == 0
 
@@ -74,7 +77,7 @@ def test_a_worktree_that_has_to_stay_leaves_the_runs_outcome_and_exit_code_alone
 def test_a_cleanup_that_breaks_leaves_the_runs_outcome_and_exit_code_alone_too(settings, capsys):
     box = drivable(settings)
 
-    def broken(*args):
+    def broken(*args, **options):
         raise sqlite3.OperationalError("database is locked")
 
     box.git.worktree_remove = broken
@@ -118,6 +121,65 @@ def test_a_run_stopped_while_a_coordinator_drives_it_is_cleaned_up_by_that_coord
     assert len(removals(box)) == 1
 
 
+def with_a_paused_run(settings):
+    box = drivable(settings)
+    main(["start", URL, "--no-run"], container=box)
+    run = the_run(box)
+    box.git.worktree_add("/repo", worktree(settings), "review-loop/pr-1004", run.head_sha)
+    run.state, run.pause_reason, run.resume_state = RunState.PAUSED, PauseReason.AGENT_FAILED, RunState.REVIEWING
+    runs_repo.save_run(box.conn, run)
+    return box, run.id
+
+
+def stop_during(monkeypatch, owner, name, box, run_id):
+    """A stop from another terminal, in the moment before the call named here does its work."""
+    real = getattr(owner, name)
+
+    def interrupted(*args, **options):
+        monkeypatch.setattr(owner, name, real)
+        main(["stop", run_id()], container=box)
+        return real(*args, **options)
+
+    monkeypatch.setattr(owner, name, interrupted)
+
+
+@pytest.mark.parametrize("flags", [[], ["--no-run"]])
+def test_a_stop_that_finds_a_resume_holding_the_lock_is_cleaned_up_when_the_resume_ends(settings, capsys, monkeypatch, flags):
+    box, run_id = with_a_paused_run(settings)
+    stop_during(monkeypatch, box.git, "remote_branch_head", box, lambda: run_id)
+
+    main(["resume", run_id, *flags], container=box)
+
+    assert the_run(box).state == RunState.CANCELLED and box.git.worktrees == set() and len(removals(box)) == 1
+    assert f"worktree removed: {worktree(settings)}" in capsys.readouterr().out
+    assert not RunLock(settings.state_dir, "webapp", 1004).is_held()
+
+
+def test_a_stop_that_lands_while_a_coordinator_reports_its_pause_is_cleaned_up_too(settings, capsys, monkeypatch):
+    box = drivable(settings)
+    box.agents["codex"].on_run = lambda request: main(["pause", the_run(box).id], container=box)
+    stop_during(monkeypatch, cli_main, "_report_final", box, lambda: the_run(box).id)
+
+    main(["start", URL, "--no-preflight"], container=box)
+
+    assert the_run(box).state == RunState.CANCELLED and box.git.worktrees == set()
+    assert f"worktree removed: {worktree(settings)}" in capsys.readouterr().out
+
+
+def test_show_does_not_call_a_worktree_kept_that_has_gone_since(settings, capsys):
+    box, run_id = with_a_paused_run(settings)
+    box.git.clean[worktree(settings)] = False
+    Path(worktree(settings)).mkdir(parents=True)
+    main(["stop", run_id], container=box)
+    main(["show", run_id], container=box)
+    assert "(kept: it holds changes review-loop did not make)" in capsys.readouterr().out
+
+    Path(worktree(settings)).rmdir()
+    main(["show", run_id], container=box)
+
+    assert f"worktree: {worktree(settings)} (gone: it was kept when the run ended: it holds changes review-loop did not make)" in capsys.readouterr().out
+
+
 def test_stop_cleans_up_itself_when_no_coordinator_has_the_run(settings, capsys):
     box = drivable(settings)
     main(["start", URL, "--no-run"], container=box)
@@ -135,6 +197,7 @@ def test_stop_names_what_keeps_the_worktree(settings, capsys):
     main(["start", URL, "--no-run"], container=box)
     box.git.worktree_add("/repo", worktree(settings), "review-loop/pr-1004", "h" * 40)
     box.git.clean[worktree(settings)] = False
+    Path(worktree(settings)).mkdir(parents=True)
     capsys.readouterr()
 
     assert main(["stop", the_run(box).id], container=box) == 0

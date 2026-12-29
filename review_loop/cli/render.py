@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 from review_loop.services.cleanup import Cleanup, WorktreeFate
 from review_loop.types.run import AgentChoice, PauseReason, Run, RunState
 
@@ -27,6 +29,7 @@ def render_show(run: Run, findings: list, configured: dict[str, AgentChoice] | N
     """`configured` is what the repository's config says now; it is printed only when it differs from what the run recorded."""
     state = _state(run) + (" (no coordinator; resume continues from this phase)" if unattended else "")
     state += " (coordinator still finishing its phase; resume after it exits)" if finishing else ""
+    fate = ": ".join(filter(None, _worktree_fate(run)))
     lines = [
         f"run {run.id}: {run.pr_url}",
         f"state: {state}" + (f", outcome {run.outcome.value}" if run.outcome else ""),
@@ -37,7 +40,7 @@ def render_show(run: Run, findings: list, configured: dict[str, AgentChoice] | N
         "versions: " + (", ".join(f"{name} {version}" for name, version in sorted(run.versions.items())) or "none recorded"),
         f"agents: {_agents(run.agents)}",
         *([f"agents in config now: {_agents(configured)}"] if configured and configured != run.agents else []),
-        f"worktree: {run.worktree_path or 'not prepared'}{_worktree_fate(run)}",
+        f"worktree: {run.worktree_path or 'not prepared'}" + (f" ({fate})" if fate else ""),
         *_prepare_failure_lines(run),
         *_coordinator_failure_lines(run),
         *_preflight_failure_lines(run),
@@ -54,15 +57,16 @@ def render_show(run: Run, findings: list, configured: dict[str, AgentChoice] | N
 
 def worktree_line(run: Run) -> str:
     """Where a finished run's worktree went; "" for a run that had none and for one not cleaned up yet."""
-    cleanup = run.extra.get("worktree_cleanup")
-    if not cleanup:
-        return ""
-    return f"worktree {cleanup['status']}: {run.worktree_path}" + (f" ({cleanup['detail']})" if cleanup["detail"] else "")
+    status, detail = _worktree_fate(run)
+    return f"worktree {status}: {run.worktree_path}" + (f" ({detail})" if detail else "") if status else ""
 
 
-def _worktree_fate(run: Run) -> str:
-    cleanup = run.extra.get("worktree_cleanup")
-    return f" ({': '.join(filter(None, [cleanup['status'], cleanup['detail']]))})" if cleanup else ""
+def _worktree_fate(run: Run) -> tuple[str, str]:
+    """One that was kept can go later, by a person's hand or with a newer run of the pull request."""
+    cleanup = run.extra.get("worktree_cleanup") or {"status": "", "detail": ""}
+    if cleanup["status"] == WorktreeFate.KEPT and not Path(run.worktree_path).exists():
+        return "gone", f"it was kept when the run ended: {cleanup['detail']}"
+    return cleanup["status"], cleanup["detail"]
 
 
 def sweep_lines(result: Cleanup, dry_run: bool) -> list[str]:

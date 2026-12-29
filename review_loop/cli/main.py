@@ -168,6 +168,7 @@ def command_start(args, box: Container) -> int:
     except AlreadyLocked as error:
         print(str(error), file=sys.stderr)
         return 3
+    run = None
     try:
         result = start_run(args.url, settings=box.settings, conn=box.conn, github=box.github, git=box.git, clock=box.clock,
                            versions=box.versions, author_session=args.author_session, inspect_only=args.inspect_only)
@@ -183,7 +184,7 @@ def command_start(args, box: Container) -> int:
         if not args.detach:
             return _drive(box, run, lock)
     finally:
-        lock.release()
+        _let_go(box, run, lock)
     return _detach(box, run)
 
 
@@ -231,7 +232,7 @@ def command_drive(args, box: Container) -> int:
             return 1
         return _drive(box, run, lock)
     finally:
-        lock.release()
+        _let_go(box, run, lock)
 
 
 def _claim(box: Container, run_id: str) -> Result[tuple, int]:
@@ -247,6 +248,23 @@ def _claim(box: Container, run_id: str) -> Result[tuple, int]:
         print(f"{error}; a coordinator is driving run {run.id}, follow it with `review-loop wait {run.id}`", file=sys.stderr)
         return Err(3)
     return Ok((runs_repo.get_run(box.conn, run_id), lock))
+
+
+def _let_go(box: Container, run, lock: RunLock) -> None:
+    """Release the lock, then look once more: a stop that found it taken left the cleanup to this process, and one that comes
+    after the release takes the lock itself."""
+    lock.release()
+    current = runs_repo.get_run(box.conn, run.id) if run else None
+    if current is None or current.state not in runs_repo.TERMINAL_STATES or "worktree_cleanup" in current.extra:
+        return
+    try:
+        lock.acquire()
+    except AlreadyLocked:
+        return
+    try:
+        _print_worktree_line(_clean_up_if_finished(box, current))
+    finally:
+        lock.release()
 
 
 def _refusal_line(box: Container, repo_name: str, pr_number: int, refusal, inspect_only: bool) -> str:
@@ -347,7 +365,7 @@ def command_resume(args, box: Container) -> int:
         if not args.detach:
             return _drive(box, result.value, lock)
     finally:
-        lock.release()
+        _let_go(box, run, lock)
     return _detach(box, result.value)
 
 

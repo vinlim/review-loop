@@ -1248,10 +1248,19 @@ Now a run that completes, fails or is stopped cleans up while its coordinator st
   knows its own content by the tree hash it recorded. A person's edits, another branch, and verified
   commits that `push_verified_fixes = false` held back keep the worktree, and the run records the reason.
 - **What git would not report keeps the worktree.** `git status` says nothing about a change to a file
-  marked skip-worktree or assume-unchanged, and a tree hash holds only the commit of a submodule or of a
-  clone inside the worktree. Work there would be deleted unnoticed, so a worktree with any of these stays.
+  marked skip-worktree or assume-unchanged, or about files in the folder of a submodule nobody
+  initialised. A tree hash holds only the commit of a submodule or of a clone inside the worktree. Work
+  there would be deleted unnoticed, so a worktree with any of these stays.
   Where the prepare step initialises submodules, that is every worktree. One that someone locked with
   `git worktree lock` stays as well.
+- **What a patch would not hold keeps it too.** The patch is made from the files as `git add -A` takes
+  them, which leaves out a version that is only staged, and text a clean filter removes, such as notebook
+  output. The loop's own checks stage what they verify, so a staged tree that the loop recorded is allowed.
+- **The last look comes after the folder has moved.** Someone can save a file between the verdict and the
+  removal. Once the folder has moved, nobody can save into it by its old path, so it is judged again
+  there. If anything differs, it moves back, together with whatever was written at the old place meanwhile.
+  Until that look it is called `<worktree>.leaving`, a name no cleanup deletes. If the cleanup is killed
+  then, the next one moves it back and judges it again.
 - **A paused run keeps its worktree**, because `resume` continues in it.
 - **Another run on the same pull request prepares a new worktree.** That happened after 13% of finished
   runs, and costs about ten seconds each time.
@@ -1260,7 +1269,8 @@ Now a run that completes, fails or is stopped cleans up while its coordinator st
   commands can take minutes, and a person can save a file meanwhile, so the worktree is judged again when
   they are done. If it has to stay after all, the reason says its teardown has already run. The scripts
   get the protection the prepare scripts have: a pull request that changes one pauses with
-  `scripts_changed`, and `doctor` checks that they exist.
+  `scripts_changed`, and `doctor` checks that they exist. Teardown can drop a database, so before it runs,
+  every file of the checkout that its commands name has to match the base branch's copy.
 - **Transcripts are deleted by session id**, and only from the folder Claude Code named after the
   worktree. `claude purge` was ruled out, because it also deletes sessions the loop never started and the
   main checkout's entry in `~/.claude.json`.
@@ -1278,7 +1288,14 @@ Now a run that completes, fails or is stopped cleans up while its coordinator st
 - **A cleanup that breaks does not change how the run ended.** The error goes to stderr, which is the
   coordinator's log in a detached run, and the next `clean` tries again.
 - **`wait` returns after the cleanup**, so its closing lines can say what happened to the worktree.
+- **Whoever holds the lock looks once more after releasing it.** A `stop` that finds the lock taken leaves
+  the cleanup to the holder, which can be a `resume` about to end. The stop is recorded before it tries
+  the lock, so either the stop gets the lock or the holder sees the stop.
+- **A folder that is not a worktree is never reused.** An editor can make the folder again after a removal.
+  Preparation pauses with `workspace_foreign` and leaves its files alone.
 
-Residuals: files git ignores are deleted without being looked at. Codex's session files, Claude
+Residuals: files git ignores are deleted without being looked at. A program that still has a file of the
+worktree open can write to it until it is deleted. A commit someone made on a detached head and then left
+goes with the worktree's reflog, as it does with `git worktree remove`. Codex's session files, Claude
 transcripts no run recorded, and the `review-loop/pr-<n>` branches stay. An inspect-only run ends paused,
 so its worktree stays until someone stops the run, or runs `clean` after the pull request has closed.

@@ -8,6 +8,7 @@ class FakeGit:
         self.refuse_removal = ""  # git's error, when a removal should fail
         self.clean: dict[str, bool] = {}
         self.unseen: list[str] = []  # where git would not show a change
+        self.missing: list[str] = []  # changes no tree would hold
         self.changed: list[str] = ["app/X.php"]
         self.diff_text: str = "diff --git a/app/X.php b/app/X.php\n"
         self.log_lines: list[str] = []
@@ -51,11 +52,14 @@ class FakeGit:
         self.heads[path] = start_point
         self.branches[path] = branch
 
-    def worktree_remove(self, repo_path: str, path: str, aside: str) -> None:
+    def worktree_remove(self, repo_path: str, path: str, aside: str, unchanged) -> None:
         self._record("worktree_remove", repo_path, path)
         if self.refuse_removal:
             raise RuntimeError(self.refuse_removal)
         self.worktrees.remove(path)
+
+    def worktree_recover(self, path: str) -> None:
+        pass
 
     def worktree_locked(self, path: str) -> bool:
         return False
@@ -107,6 +111,12 @@ class FakeGit:
     def working_tree_hash(self, path: str) -> str:
         self._record("working_tree_hash", path)
         return self.working_trees.get(path, "t" * 40)
+
+    def staged_tree_hash(self, path: str) -> str:
+        return self.working_trees.get(path, "t" * 40)
+
+    def changes_missing_from(self, path: str, tree: str) -> list[str]:
+        return list(self.missing)
 
     def stage_all_and_tree_hash(self, path: str) -> str:
         """The same tree `working_tree_hash` reports, as in git, unless a test scripts what staging sees."""
