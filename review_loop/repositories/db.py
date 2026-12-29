@@ -74,14 +74,24 @@ def connect(path: str) -> sqlite3.Connection:
 
 def migrate(conn: sqlite3.Connection) -> None:
     conn.execute("create table if not exists schema_version (version integer primary key, applied_at text not null)")
-    applied = conn.execute("select coalesce(max(version), 0) from schema_version").fetchone()[0]
-    for version, script in enumerate(MIGRATIONS[applied:], start=applied + 1):
-        conn.execute("begin")
-        for statement in _statements(script):
+    while _applied_version(conn) < len(MIGRATIONS):
+        _apply_next(conn)
+
+
+def _applied_version(conn: sqlite3.Connection) -> int:
+    return conn.execute("select coalesce(max(version), 0) from schema_version").fetchone()[0]
+
+
+def _apply_next(conn: sqlite3.Connection) -> None:
+    """Another process may have migrated since the caller looked, so the version that counts is the one read under the write lock."""
+    conn.execute("begin immediate")
+    version = _applied_version(conn) + 1
+    if version <= len(MIGRATIONS):
+        for statement in _statements(MIGRATIONS[version - 1]):
             conn.execute(statement)
         conn.execute("insert into schema_version (version, applied_at) values (?, ?)",
                      (version, datetime.now(timezone.utc).isoformat()))
-        conn.execute("commit")
+    conn.execute("commit")
 
 
 def _statements(script: str) -> list[str]:
