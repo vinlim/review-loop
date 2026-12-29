@@ -11,7 +11,7 @@ def session_file(projects, project, session_id, branch_lines, mtime, cwd="/x"):
     directory.mkdir(parents=True, exist_ok=True)
     path = directory / f"{session_id}.jsonl"
     lines = [json.dumps({"type": "queue-operation", "sessionId": session_id})]
-    lines += [json.dumps({"type": "user", "sessionId": session_id, "gitBranch": branch, "cwd": cwd}) for branch in branch_lines]
+    lines += [json.dumps({"type": "user", "sessionId": session_id, "gitBranch": branch, "cwd": cwd}, ensure_ascii=False) for branch in branch_lines]
     path.write_text("\n".join(lines) + "\n")
     os.utime(path, (mtime, mtime))
     return path
@@ -99,3 +99,25 @@ def test_a_transcript_deleted_during_the_search_is_skipped(tmp_path):
     match.with_name("deleted.jsonl").symlink_to(tmp_path / "gone")  # listed by the glob, missing when read
 
     assert find_author_session(tmp_path, "claude/feature") == "s1"
+
+
+def test_only_lines_that_hold_the_branch_name_are_parsed(tmp_path, monkeypatch):
+    session_file(tmp_path, "-Users-x-webapp", "s1", ["main", "claude/feature-2", "claude/feature"], time.time())
+    parsed, real_loads = [], json.loads
+    monkeypatch.setattr(json, "loads", lambda line: parsed.append(line) or real_loads(line))
+
+    assert find_author_session(tmp_path, "claude/feature") == "s1"
+    assert [real_loads(line)["gitBranch"] for line in parsed] == ["claude/feature"]
+
+
+def test_a_branch_name_that_json_escapes_is_still_found(tmp_path):
+    session_file(tmp_path, "-Users-x-webapp", "s1", ['fix/"quoted"-naïve'], time.time())
+
+    assert find_author_session(tmp_path, 'fix/"quoted"-naïve') == "s1"
+
+
+def test_a_line_that_holds_the_branch_name_in_another_field_is_not_a_match(tmp_path):
+    path = session_file(tmp_path, "-Users-x-webapp", "s1", [], time.time())
+    path.write_text(json.dumps({"type": "user", "gitBranch": "main", "cwd": "/x", "toolUseResult": {"headRefName": "claude/feature"}}) + "\n")
+
+    assert find_author_session(tmp_path, "claude/feature") == ""

@@ -34,12 +34,13 @@ def _modified_at(path: Path) -> float:
 
 
 def _mentions_branch(path: Path, head_branch: str, checkout: str) -> bool:
-    """Only lines that name a gitBranch are parsed; transcripts run to tens of thousands of lines.
+    """Parsing is most of the cost, so only lines that hold the branch name, spelled as JSON spells it, are parsed.
     With a checkout, the line must also have worked inside it or one of its worktrees."""
+    quoted_branch = json.dumps(head_branch, ensure_ascii=False)
     try:
         with path.open() as handle:
             for line in handle:
-                if '"gitBranch"' not in line:
+                if quoted_branch not in line:
                     continue
                 try:
                     record = json.loads(line)
