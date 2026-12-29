@@ -71,6 +71,9 @@ def _leader_exited(process: subprocess.Popen) -> bool:
     """Whether the leader has exited, without reaping it."""
     if process.returncode is not None:
         return True
+    if not hasattr(os, "waitid"):  # macOS offers it only from Python 3.13, and waitpid would reap the leader
+        listing = _process_listing()
+        return listing is not None and _exited_in(listing, process.pid)
     try:
         return os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None
     except ChildProcessError:
@@ -91,11 +94,17 @@ def _signal_group(process: subprocess.Popen, signal_number: int) -> set[int] | N
 
 
 def _live_members(pgid: int) -> set[int] | None:
+    listing = _process_listing()
+    return None if listing is None else _live_in(listing, pgid)
+
+
+def _process_listing() -> str | None:
+    """Every process as `pid pgid stat`, or None when ps cannot say."""
     try:
         listing = subprocess.run(["ps", "-A", "-o", "pid=,pgid=,stat="], capture_output=True, text=True, timeout=5)
     except (OSError, subprocess.TimeoutExpired):
         return None
-    return _live_in(listing.stdout, pgid) if listing.returncode == 0 else None
+    return listing.stdout if listing.returncode == 0 else None
 
 
 def _live_in(listing: str, pgid: int) -> set[int]:
@@ -106,6 +115,12 @@ def _live_in(listing: str, pgid: int) -> set[int]:
         if len(fields) >= 3 and fields[1] == str(pgid) and fields[2][0] not in "ZX" and "E" not in fields[2]:
             live.add(int(fields[0]))
     return live
+
+
+def _exited_in(listing: str, pid: int) -> bool:
+    """Whether a child is a zombie in `ps -o pid=,pgid=,stat=` output, or missing because something else reaped it."""
+    rows = (line.split() for line in listing.splitlines())
+    return all(fields[2][0] in "ZX" for fields in rows if len(fields) >= 3 and fields[0] == str(pid))
 
 
 def _survivor_warning(pgid: int, survivors: set[int] | None) -> str:
