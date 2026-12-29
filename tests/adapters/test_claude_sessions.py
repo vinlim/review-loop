@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 
 from review_loop.adapters.claude_sessions import find_author_session
+from review_loop.services.workspace import local_branch
 
 
 def session_file(projects, project, session_id, branch_lines, mtime, cwd="/Users/x/webapp"):
@@ -129,8 +130,8 @@ def test_a_worktree_path_that_is_not_valid_text_does_not_stop_the_search(tmp_pat
 
 def test_the_loops_own_worktrees_are_never_searched(tmp_path, monkeypatch):
     projects, loop_worktree = tmp_path / "projects", tmp_path / "loop" / "webapp-7"
-    checkout = checkout_with_worktrees(tmp_path / "webapp", (loop_worktree, "review-loop/pr-7"))
-    session_file(projects, project_name(loop_worktree), "loop-agent", ["review-loop/pr-7"], time.time(), cwd=str(loop_worktree))
+    checkout = checkout_with_worktrees(tmp_path / "webapp", (loop_worktree, local_branch(7)))
+    session_file(projects, project_name(loop_worktree), "loop-agent", [local_branch(7)], time.time(), cwd=str(loop_worktree))
     opened = record_opens(monkeypatch)
 
     assert find_author_session(projects, "claude/feature", local_path=checkout) == ""
