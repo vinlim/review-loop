@@ -252,10 +252,12 @@ def _claim(box: Container, run_id: str) -> Result[tuple, int]:
 
 def _let_go(box: Container, run, lock: RunLock) -> None:
     """Release the lock, then look once more: a stop that found it taken left the cleanup to this process, and one that comes
-    after the release takes the lock itself."""
+    after the release takes the lock itself. A cleanup that failed or was interrupted here is not started again."""
     lock.release()
-    current = runs_repo.get_run(box.conn, run.id) if run else None
-    if current is None or current.state not in runs_repo.TERMINAL_STATES or "worktree_cleanup" in current.extra:
+    if run is None or run.id in box.cleanups_tried:
+        return
+    current = runs_repo.get_run(box.conn, run.id)
+    if current.state not in runs_repo.TERMINAL_STATES or "worktree_cleanup" in current.extra:
         return
     try:
         lock.acquire()
@@ -411,6 +413,7 @@ def _clean_up_if_finished(box: Container, run):
 
     current = runs_repo.get_run(box.conn, run.id) or run
     if current.state in runs_repo.TERMINAL_STATES:
+        box.cleanups_tried.add(run.id)
         try:
             clean_up(build_deps(box, inspect_only=current.mode() == "inspect"), current)
         except Exception as error:  # noqa: BLE001 - the run is over, and how it ended still has to be reported

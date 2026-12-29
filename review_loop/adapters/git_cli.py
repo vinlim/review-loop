@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import itertools
 import os
 import shutil
 import tempfile
@@ -37,29 +39,35 @@ class GitCli:
 
     def worktree_add(self, repo_path: str, path: str, branch: str, start_point: str) -> None:
         if not Path(path).exists():
-            # A folder that went without git leaves its record behind, and git then refuses to add the worktree again. Usually
-            # there is none to drop, which git reports as a failure.
-            self.process.run(["git", "worktree", "remove", path], cwd=repo_path, env=self.env, timeout_seconds=self.timeout_seconds)
+            self._forget_worktree(repo_path, path)
         self._git(repo_path, "worktree", "add", "-B", branch, path, start_point)
 
     def worktree_remove(self, repo_path: str, path: str, aside: str, unchanged: Callable[[str], bool]) -> None:
         """The folder moves in one step, so nothing half deleted ever stands at `path`. Nobody can save into it by its old path
         any more, which makes the look `unchanged` takes there the last one needed. What is in `aside` gets deleted, so the folder
-        goes there only after that look."""
+        goes there only after that look. Git's record goes last: a kill before that leaves one that `worktree_add` drops."""
         leaving = _leaving(path)
         Path(path).rename(leaving)
         try:
-            if not unchanged(leaving):
-                raise RuntimeError("something in it changed while it was being removed")
-            self._git(repo_path, "worktree", "remove", path)  # the folder is no longer there, so this only drops git's record
+            may_go = unchanged(leaving)
+            if may_go:
+                Path(leaving).rename(aside)
         except BaseException:
             _put_back(leaving, path)
             raise
-        Path(leaving).rename(aside)
+        if not may_go:
+            raise RuntimeError("something in it changed while it was being removed" + _put_back(leaving, path))
+        self._forget_worktree(repo_path, path)
+
+    def _forget_worktree(self, repo_path: str, path: str) -> None:
+        """Drop git's record of a worktree whose folder is gone, because git refuses to add another at a path it still has one for.
+        Its answer does not matter: usually there is none to drop, and one that stays is dropped before the next add."""
+        with contextlib.suppress(OSError):
+            self.process.run(["git", "worktree", "remove", path], cwd=repo_path, env=self.env, timeout_seconds=self.timeout_seconds)
 
     def worktree_recover(self, path: str) -> None:
-        if Path(_leaving(path)).exists() and not Path(path).exists():
-            Path(_leaving(path)).rename(path)
+        if Path(_leaving(path)).exists() and not (Path(path).exists() and any(Path(path).iterdir())):
+            Path(_leaving(path)).rename(path)  # a rename replaces an empty folder
 
     def worktree_locked(self, path: str) -> bool:
         return (Path(path) / self._git(path, "rev-parse", "--git-path", "locked")).exists()
@@ -86,11 +94,11 @@ class GitCli:
         return flagged + clones + (submodules or ([str(stored)] if stored.is_dir() else []))
 
     def changes_missing_from(self, path: str, tree: str) -> list[str]:
-        """Files `git status` reports although `tree` has them as HEAD does: the change is only staged, or a clean filter takes it
-        out on the way into git."""
+        """Files `git status` calls changed since they were staged, although `tree` has them as they were staged: a clean filter
+        takes the change out on the way into git."""
         status = self._git_raw(path, "status", "--porcelain", "-z", "--no-renames", "--untracked-files=all")
-        held = self._git_raw(path, "diff-tree", "-r", "--name-only", "-z", "--ignore-submodules=none", "HEAD", tree)
-        return sorted({entry[3:] for entry in _names(status)} - set(_names(held)))
+        held = self._git_raw(path, "diff-tree", "-r", "--name-only", "-z", "--ignore-submodules=none", self.staged_tree_hash(path), tree)
+        return sorted({entry[3:] for entry in _names(status) if entry[1] != " "} - set(_names(held)))
 
     def reset_hard(self, path: str, sha: str) -> None:
         self._git(path, "reset", "--hard", "--quiet", sha)
@@ -232,16 +240,17 @@ def _leaving(path: str) -> str:
     return f"{path}.leaving"
 
 
-def _put_back(leaving: str, path: str) -> None:
-    """Whatever was written at the old place meanwhile goes in with the rest, as if the folder had never moved."""
+def _put_back(leaving: str, path: str) -> str:
+    """Says where to find what was written at the old place meanwhile. It stays apart, because it can be a new version of a file
+    or a fragment that must not replace one."""
+    written = next(place for number in itertools.count(1) if not (place := Path(f"{path}.written-{number}")).exists())
     try:
-        written = Path(path).rename(f"{path}.written") if Path(path).exists() else None
+        if Path(path).exists():
+            Path(path).rename(written)
         Path(leaving).rename(path)
     except OSError as error:
         raise RuntimeError(f"it could not be moved back and is now at {leaving}: {error}") from error
-    if written:
-        shutil.copytree(written, path, symlinks=True, dirs_exist_ok=True)
-        shutil.rmtree(written)
+    return f"; what was written at its old place meanwhile is in {written}" if written.exists() else ""
 
 
 def _holds_anything(folder: Path) -> bool:

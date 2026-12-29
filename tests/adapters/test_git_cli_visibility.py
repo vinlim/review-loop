@@ -147,11 +147,11 @@ def stage(worktree, name, staged, left):
 
 
 @pytest.mark.parametrize("name, left", [("app.py", "one\n"), ("notes.py", None)])
-def test_a_change_that_is_only_staged_is_missing_from_the_tree(worktree, git, name, left):
-    stage(worktree, name, "hours of work\n", left)
-    (worktree / "other.py").write_text("in the tree\n")
+def test_a_tree_of_newer_files_holds_what_was_undone_since_they_were_staged(worktree, git, name, left):
+    """The checks stage a fix, and the repair after them takes part of it back. What is staged is judged by its own tree."""
+    stage(worktree, name, "the first fix\n", left)
 
-    assert git.changes_missing_from(str(worktree), git.working_tree_hash(str(worktree))) == [name]
+    assert git.changes_missing_from(str(worktree), git.working_tree_hash(str(worktree))) == []
 
 
 def test_text_a_filter_takes_out_on_the_way_into_git_is_missing_from_the_tree(worktree, git):

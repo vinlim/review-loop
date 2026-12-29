@@ -156,7 +156,7 @@ def _trees_the_loop_left(deps: Deps, history: list[Run]) -> set[str]:
     """What the author or the checks left in the worktree, staged or not. A tree that changed under the checks holds an edit
     someone else made."""
     checked = [result for past in history for result in verification_repo.list_results(deps.conn, past.id)]
-    return ({past.extra[key] for past in history for key in ("loop_tree", "fix_tree") if past.extra.get(key)}
+    return ({past.extra[key] for past in history for key in ("loop_tree", "fix_tree", "fix_staged") if past.extra.get(key)}
             | {result["tree_hash"] for result in checked if result["status"] != "tree_changed"})
 
 
@@ -179,7 +179,8 @@ def _shared_commit(deps: Deps, run: Run, repo_config: RepositoryConfig, path: st
 def _changed_teardown_scripts(deps: Deps, run: Run, repo_config: RepositoryConfig, path: str) -> list[str]:
     """A file in the checkout that the commands name, as a script or an option's value, is only as trusted as the base branch's
     copy. One outside the checkout is not the pull request's."""
-    named = {os.path.normpath(argument) for command in repo_config.workspace.teardown for argument in command}
+    arguments = [argument for command in repo_config.workspace.teardown for argument in command]
+    named = {os.path.normpath(name) for argument in arguments for name in (argument, argument.partition("=")[2])}
     inside = sorted(name for name in named if name != "." and not name.startswith(("/", "..")))
     differing = deps.git.paths_differing_from(path, run.merge_base_sha, inside) if inside else []
     return [name for name in differing if name in named]

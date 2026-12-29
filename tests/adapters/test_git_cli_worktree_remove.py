@@ -53,27 +53,30 @@ def test_the_next_worktree_can_be_added_while_the_old_folder_is_still_there_to_d
     assert git.worktree_exists(str(worktree)) and git.is_clean(str(worktree))
 
 
-def test_a_worktree_git_refuses_to_remove_is_put_back_where_it_was(repo, worktree, git):  # noqa: F811
-    sh(repo, "git", "worktree", "lock", str(worktree))
-    aside = worktree.parent / ".removing" / "app-1.x"
-
-    with pytest.raises(RuntimeError) as raised:
-        git.worktree_remove(str(repo), str(worktree), str(aside), anything)
-
-    assert "locked" in str(raised.value)
-    assert git.is_clean(str(worktree)) and not aside.exists()
-
-
-def test_a_removal_that_cannot_even_start_git_puts_the_folder_back(repo, worktree, git, monkeypatch):  # noqa: F811
-    aside = worktree.parent / ".removing" / "app-1.x"
+def test_a_record_git_does_not_drop_undoes_nothing_and_goes_with_the_next_worktree(repo, worktree, git, monkeypatch):  # noqa: F811
+    head, aside = sh(repo, "git", "rev-parse", "HEAD"), worktree.parent / ".removing" / "app-1.x"
 
     def no_more_processes(*args, **kwargs):
         raise OSError(35, "Resource temporarily unavailable")
 
     monkeypatch.setattr(git.process, "run", no_more_processes)
-    with pytest.raises(OSError):
-        git.worktree_remove(str(repo), str(worktree), str(aside), anything)
+    git.worktree_remove(str(repo), str(worktree), str(aside), anything)
     monkeypatch.undo()
+    assert aside.exists() and not worktree.exists() and "app-1" in registered(repo)
+
+    git.worktree_add(str(repo), str(worktree), "review-loop/pr-1", head)
+
+    assert git.is_clean(str(worktree)) and registered(repo).count("app-1") == 1
+
+
+def test_a_removal_that_cannot_look_puts_the_folder_back(repo, worktree, git):  # noqa: F811
+    aside = worktree.parent / ".removing" / "app-1.x"
+
+    def broken(moved):
+        raise OSError(35, "Resource temporarily unavailable")
+
+    with pytest.raises(OSError):
+        git.worktree_remove(str(repo), str(worktree), str(aside), broken)
 
     assert git.is_clean(str(worktree)) and not aside.exists()
 
@@ -123,29 +126,49 @@ def test_a_worktree_that_changed_before_the_move_is_put_back(repo, worktree, git
     assert git.is_clean(str(worktree)) and not aside.exists() and "app-1" in registered(repo)
 
 
-def test_a_file_saved_at_the_old_place_during_the_removal_is_put_back_with_the_rest(repo, worktree, git):  # noqa: F811
-    """An editor that has the file open makes the folder again to save it, and git then refuses the removal."""
-    def saved_meanwhile(moved):
-        (worktree / "src").mkdir(parents=True)
-        (worktree / "src" / "notes.txt").write_text("hours of work\n")
-        return True
-
-    with pytest.raises(RuntimeError):
-        git.worktree_remove(str(repo), str(worktree), str(worktree.parent / ".removing" / "app-1.x"), saved_meanwhile)
-
-    assert (worktree / "src" / "notes.txt").read_text() == "hours of work\n" and git.worktree_exists(str(worktree))
-    assert "app-1" in registered(repo) and sorted(entry.name for entry in worktree.parent.iterdir()) == [".removing", "app-1"]
+def saved_at_the_old_place(worktree, answer):
+    """An editor or a program that has a file open makes the folder again to save it."""
+    def look(moved):
+        worktree.mkdir()
+        (worktree / "a.log").write_text("day 3\n")
+        return answer
+    return look
 
 
-def test_files_an_earlier_failure_left_beside_the_worktree_are_not_mixed_into_it(repo, worktree, git):  # noqa: F811
-    earlier = worktree.parent / "app-1.written"
-    earlier.mkdir()
-    (earlier / "notes.txt").write_text("from before\n")
+def test_a_file_saved_at_the_old_place_stays_there_when_the_worktree_goes(repo, worktree, git):  # noqa: F811
+    git.worktree_remove(str(repo), str(worktree), str(worktree.parent / ".removing" / "app-1.x"), saved_at_the_old_place(worktree, True))
 
-    with pytest.raises(RuntimeError):
-        git.worktree_remove(str(repo), str(worktree), str(worktree.parent / ".removing" / "app-1.x"), lambda moved: False)
+    assert [entry.name for entry in worktree.iterdir()] == ["a.log"] and (worktree.parent / ".removing" / "app-1.x").exists()
 
-    assert git.is_clean(str(worktree)) and (earlier / "notes.txt").exists()
+
+def test_a_file_saved_at_the_old_place_never_replaces_the_one_in_a_worktree_that_stays(repo, worktree, git):  # noqa: F811
+    (worktree / "a.log").write_text("day 1, day 2\n")
+
+    for number in (1, 2):
+        with pytest.raises(RuntimeError, match=f"what was written at its old place meanwhile is in .*app-1.written-{number}"):
+            git.worktree_remove(str(repo), str(worktree), str(worktree.parent / ".removing" / "app-1.x"), saved_at_the_old_place(worktree, False))
+
+    assert (worktree / "a.log").read_text() == "day 1, day 2\n" and git.worktree_exists(str(worktree))
+    assert [(worktree.parent / f"app-1.written-{number}" / "a.log").read_text() for number in (1, 2)] == ["day 3\n"] * 2
+
+
+@pytest.mark.parametrize("killed_after", ["leaving", "aside"])
+def test_a_removal_killed_after_either_move_leaves_a_worktree_or_nothing(repo, worktree, git, monkeypatch, killed_after):  # noqa: F811
+    """A kill runs no handler, so the state on disk after each step has to be one that recovery and the next worktree can use."""
+    head, aside = sh(repo, "git", "rev-parse", "HEAD"), worktree.parent / ".removing" / "app-1.x"
+    if killed_after == "leaving":
+        worktree.rename(f"{worktree}.leaving")
+    else:
+        monkeypatch.setattr(git, "_forget_worktree", lambda *args: None)
+        git.worktree_remove(str(repo), str(worktree), str(aside), anything)
+        monkeypatch.undo()
+
+    git.worktree_recover(str(worktree))
+
+    assert worktree.exists() == (killed_after == "leaving")
+    if not worktree.exists():
+        git.worktree_add(str(repo), str(worktree), "review-loop/pr-1", head)
+    assert git.is_clean(str(worktree)) and git.current_branch(str(worktree)) == "review-loop/pr-1"
 
 
 def test_nothing_is_moved_aside_to_be_deleted_before_the_last_look(repo, worktree, git):  # noqa: F811
@@ -164,3 +187,23 @@ def test_a_removal_interrupted_during_the_last_look_leaves_the_worktree_where_it
         git.worktree_remove(str(repo), str(worktree), str(worktree.parent / ".removing" / "app-1.x"), interrupted)
 
     assert git.is_clean(str(worktree))
+
+
+def test_an_empty_folder_at_the_old_place_does_not_strand_a_worktree_whose_removal_was_killed(repo, worktree, git):  # noqa: F811
+    (worktree / "notes.txt").write_text("mine\n")
+    worktree.rename(f"{worktree}.leaving")
+    worktree.mkdir()
+
+    git.worktree_recover(str(worktree))
+
+    assert (worktree / "notes.txt").read_text() == "mine\n" and git.worktree_exists(str(worktree))
+
+
+def test_a_folder_with_files_at_the_old_place_is_left_alone_by_the_recovery(repo, worktree, git):  # noqa: F811
+    worktree.rename(f"{worktree}.leaving")
+    worktree.mkdir()
+    (worktree / "saved.txt").write_text("newer\n")
+
+    git.worktree_recover(str(worktree))
+
+    assert [entry.name for entry in worktree.iterdir()] == ["saved.txt"] and (worktree.parent / "app-1.leaving" / ".git").exists()

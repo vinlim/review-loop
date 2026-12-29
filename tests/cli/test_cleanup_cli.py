@@ -166,6 +166,24 @@ def test_a_stop_that_lands_while_a_coordinator_reports_its_pause_is_cleaned_up_t
     assert f"worktree removed: {worktree(settings)}" in capsys.readouterr().out
 
 
+@pytest.mark.parametrize("interruption", [KeyboardInterrupt, sqlite3.OperationalError])
+def test_a_cleanup_that_was_interrupted_is_left_for_the_next_one(settings, capsys, interruption):
+    """Trying again at once would run teardown a second time, against the wish of whoever pressed Ctrl-C."""
+    box, tries = drivable(settings), []
+
+    def interrupted(*args, **options):
+        tries.append(args)
+        raise interruption("now")
+
+    box.git.worktree_remove = interrupted
+    try:
+        main(["start", URL, "--no-preflight"], container=box)
+    except KeyboardInterrupt:
+        pass
+
+    assert len(tries) == 1 and the_run(box).state == RunState.COMPLETE and "worktree_cleanup" not in the_run(box).extra
+
+
 def test_show_does_not_call_a_worktree_kept_that_has_gone_since(settings, capsys):
     box, run_id = with_a_paused_run(settings)
     box.git.clean[worktree(settings)] = False

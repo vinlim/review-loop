@@ -960,7 +960,7 @@ def test_a_stop_that_lands_during_a_fix_keeps_the_tree_the_fix_left_on_record(se
 
     final = step(h.deps, run)
 
-    assert final.state == RunState.CANCELLED and final.extra["fix_tree"] == "f" * 40
+    assert final.state == RunState.CANCELLED and final.extra["fix_tree"] == final.extra["fix_staged"] == "f" * 40
 
 
 def test_a_pause_that_lands_during_a_repair_never_makes_the_resume_run_another_one_on_top_of_it(settings, tmp_path):

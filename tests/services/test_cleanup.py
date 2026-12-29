@@ -340,6 +340,29 @@ def test_an_index_the_checks_left_staged_is_the_loops_own_unless_someone_edited_
     assert finished.clean_up().worktree == expected
 
 
+def test_a_repair_that_dropped_a_file_the_checks_had_staged_does_not_keep_the_worktree(finished):
+    (finished.path / "helper.py").write_text("part of the first fix\n")
+    checked = finished.git.stage_all_and_tree_hash(str(finished.path))
+    verification_repo.add_result(finished.conn, finished.run.id, 1, 1, checked, [], "failed", "", "t")
+    (finished.path / "helper.py").unlink()
+    (finished.path / "app.py").write_text("the repair, cut sh")
+    finished.record(fix_tree=finished.tree())
+    unfinished = finished.tree()
+
+    finished.assert_removed(finished.clean_up())
+
+    [patch] = finished.recorded().extra["discarded_fix_patches"]
+    assert applied_to_the_pull_request(finished, patch) == unfinished
+
+
+def test_what_the_author_staged_itself_before_it_was_cut_off_does_not_keep_the_worktree(finished):
+    sh(finished.path, "git", "mv", "app.py", "main.py")
+    (finished.path / "main.py").write_text("moved, then ed")
+    finished.record(fix_tree=finished.tree(), fix_staged=finished.git.staged_tree_hash(str(finished.path)))
+
+    finished.assert_removed(finished.clean_up())
+
+
 def test_a_folder_that_is_no_longer_a_worktree_is_kept(finished):
     (finished.path / ".git").unlink()
 
@@ -358,18 +381,20 @@ def test_a_worktree_someone_locked_is_kept_before_teardown_drops_anything(finish
     assert finished.process.calls == []
 
 
-def test_a_worktree_that_cannot_be_taken_out_of_git_is_put_back_and_goes_the_next_time(finished, monkeypatch):
-    real = GitCli._git
+def test_a_worktree_goes_even_when_git_does_not_drop_its_record_and_the_next_one_can_be_added(finished, monkeypatch):
+    real = SubprocessRunner.run
 
-    def failing(self, cwd, *args):
-        if args[:2] == ("worktree", "remove"):
+    def failing(self, argv, *args, **options):
+        if argv[:3] == ["git", "worktree", "remove"]:
             raise OSError(35, "Resource temporarily unavailable")
-        return real(self, cwd, *args)
+        return real(self, argv, *args, **options)
 
-    monkeypatch.setattr(GitCli, "_git", failing)
-    finished.assert_kept(finished.clean_up(), "Resource temporarily unavailable")
+    monkeypatch.setattr(SubprocessRunner, "run", failing)
+    result = finished.clean_up()
     monkeypatch.undo()
 
+    assert result.worktree == "removed" and not finished.path.exists()
+    finished.git.worktree_add(str(finished.local), str(finished.path), "review-loop/pr-1004", finished.head)
     finished.assert_removed(finished.clean_up())
 
 
@@ -419,7 +444,8 @@ def test_a_teardown_script_the_pull_request_changed_is_never_run(finished):
     assert finished.process.calls == []
 
 
-@pytest.mark.parametrize("command", [["bash", "teardown.sh"], ["bash", "-e", "./teardown.sh"], ["docker", "compose", "-f", "teardown.sh", "down"]])
+@pytest.mark.parametrize("command", [["bash", "teardown.sh"], ["bash", "-e", "./teardown.sh"], ["docker", "compose", "-f", "teardown.sh", "down"],
+                                     ["docker", "compose", "--file=teardown.sh", "down"]])
 def test_any_file_of_the_pull_request_the_command_names_is_checked(finished, command):
     finished.configure(teardown=[command])
     (finished.path / "teardown.sh").write_text("dropdb production\n")

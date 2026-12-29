@@ -349,3 +349,19 @@ def test_a_change_the_patch_would_not_hold_pauses_instead_of_being_discarded_wit
 
     assert result.error == WorkspaceProblem.DIRTY
     assert not any(call[0] in ("write_patch", "stage_all", "reset_hard") for call in git.calls)
+
+
+def test_a_worktree_whose_cleanup_was_killed_is_put_back_before_a_new_one_could_replace_it(settings, tmp_path):
+    repo = settings.repositories["webapp"]
+    head = real_checkout(repo.local_path, tmp_path / "origin.git")
+    git, process = GitCli(SubprocessRunner(), env={"PATH": os.environ["PATH"]}), FakeProcessRunner()
+    process.script(["bash", ".claude/worktree-setup.sh"])
+    path = repo.worktree_root / "webapp-1004"
+    git.worktree_add(str(repo.local_path), str(path), "review-loop/pr-1004", head)
+    (path / "notes.txt").write_text("mine\n")
+    path.rename(f"{path}.leaving")
+
+    result = prepare_workspace(replace(run_for(), head_sha=head), repo, git=git, process=process, state_dir=tmp_path / "state",
+                               base_env={"PATH": "/usr/bin"}, changed_paths=[])
+
+    assert result.error == WorkspaceProblem.DIRTY and (path / "notes.txt").read_text() == "mine\n"

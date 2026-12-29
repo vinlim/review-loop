@@ -167,10 +167,11 @@ is in the run directory, and the next `clean` tries again. So it has to succeed 
 left to drop. If someone changes a file while the command runs, the worktree is kept without its
 database, and the reason ends with `its teardown has already run`.
 
-When the command names a file in the repository, it runs only if the worktree's copy of that file matches
-the base branch's; otherwise the worktree is kept. review-loop does not look further than the names in
-the command. With `make teardown` it would run the pull request's `Makefile` unchecked, so name a script,
-or keep one outside the repository as above.
+When the command names a file in the repository, it runs only if the worktree's copy of that file
+matches the base branch's; otherwise the worktree is kept. The name has to be an argument of its own or
+come after a `=`, and review-loop does not look at what that file uses. With `make teardown` it would
+run the pull request's `Makefile` unchecked, so name a script, or keep one outside the repository as
+above.
 
 To throw a kept worktree away, run `git worktree remove --force <path>` in your checkout. That skips the
 teardown command, so drop the database yourself.

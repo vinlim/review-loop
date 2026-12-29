@@ -55,6 +55,7 @@ def _record_fix_tree(deps: Deps, run: Run) -> None:
     from loop_tree, so a resume after a pause or a failure still refuses to start another fix on top of it."""
     try:
         run.extra["fix_tree"] = deps.git.working_tree_hash(run.worktree_path)
+        run.extra["fix_staged"] = deps.git.staged_tree_hash(run.worktree_path)
     except (RuntimeError, OSError):  # unreadable, so cleanup keeps the worktree; how the fix went is what the run has to say
         return
     record_progress(deps, run)

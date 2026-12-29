@@ -56,6 +56,7 @@ def prepare_workspace(run: Run, repo: RepositoryConfig, *, git: GitClient, proce
     branch = local_branch(run.pr_number)
     discarded = ""
     git.fetch(str(repo.local_path), "origin", [run.base_ref, run.head_ref])
+    git.worktree_recover(path)
     if git.worktree_exists(path):
         if git.current_branch(path) != branch:
             return Err(WorkspaceProblem.FOREIGN)
