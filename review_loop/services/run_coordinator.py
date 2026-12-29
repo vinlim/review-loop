@@ -512,7 +512,7 @@ def _assess_prompt(deps: Deps, run: Run, repo_config, directory, findings: list[
     (directory / "packet-assess.md").write_text(packet)
     return fill_template(template(deps, "assess"), {
         **pull_values(pull, run), "packet_path": str(directory / "packet-assess.md"),
-        "authorship_line": ("This session continues the one that wrote the PR; still verify against the code, not memory."
+        "authorship_line": ("This session continues one that worked on this PR's branch; still verify against the code, not memory."
                             if author_resume(run, repo_config)
                             else "You have no session memory of writing this code; assess from the code and the packet."),
         "alignment_block": alignment_block(deps, run),

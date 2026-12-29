@@ -43,7 +43,7 @@ class Harness:
         self.deps = Deps(settings=settings, conn=self.conn, git=self.git, github=self.github, process=self.process,
                          clock=self.clock, agents={"codex": self.reviewer, "claude": self.author}, prompts_dir=ROOT / "review_loop" / "prompts",
                          schemas_dir=ROOT / "review_loop" / "schemas", base_env={"PATH": "/usr/bin"}, runs_dir=tmp_path / "runs",
-                         find_author_session=lambda agent, branch, local_path="": "desktop-session" if (agent, branch) == ("claude", "claude/change") else "",
+                         find_author_session=lambda *asked: "desktop-session" if asked == ("claude", "claude/change", str(settings.repositories["webapp"].local_path)) else "",
                          inspect_only=inspect_only)
         self.run = start_run(URL, settings=settings, conn=self.conn, github=self.github, git=self.git, clock=self.clock, versions={},
                              inspect_only=inspect_only).value
@@ -196,6 +196,7 @@ def test_the_assessment_applies_dispositions_files_adjacent_findings_and_moves_t
     assert items[0]["source_pr"] == 1004 and items[0]["status"] == "new"
     request = h.author.requests[0]
     assert request.phase == "assess" and request.tools_policy == "read-only" and request.resume_session_id == "desktop-session"
+    assert "This session continues one that worked on this PR's branch" in request.prompt
     assert "## Active findings" in (tmp_path / "runs" / run.id / "pass-1" / "packet-assess.md").read_text()
     assert run.author_session == "sess-assess"
 
