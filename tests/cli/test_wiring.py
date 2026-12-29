@@ -27,11 +27,12 @@ def test_build_deps_picks_the_stdout_notifier_off_macos(settings):
     assert type(deps.notifier).__name__ == "StdoutNotifier"
 
 
-def test_the_author_session_finder_scans_the_claude_projects_dir(settings, tmp_path, monkeypatch):
-    projects = tmp_path / "projects" / "-Users-x-webapp"
+def test_the_author_session_finder_scans_the_claude_projects_dir(settings):
+    box = container(settings)
+    projects = box.claude_projects / "-Users-x-webapp"
     projects.mkdir(parents=True)
     (projects / "abc.jsonl").write_text('{"type":"user","sessionId":"abc","gitBranch":"claude/change","cwd":"/Users/x/webapp"}\n')
-    deps = build_deps(container(settings), inspect_only=False, platform="linux", claude_projects_dir=tmp_path / "projects")
+    deps = build_deps(box, inspect_only=False, platform="linux")
 
     assert deps.find_author_session("claude", "claude/change") == "abc"
     assert deps.find_author_session("claude", "claude/change", "/Users/x/webapp") == "abc"

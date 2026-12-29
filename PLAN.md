@@ -90,13 +90,14 @@ review-loop wait <run-id>                # follow a run another process drives, 
 review-loop status [run-id]
 review-loop show <run-id>                # findings, dispositions, verification, publication receipts
 review-loop pause|resume [--detach]|stop <run-id>
+review-loop clean [--dry-run]            # remove what finished runs left behind (section 33)
 review-loop align <run-id> --file <decision.md>   # optional override; never required
 review-loop inbox list|show|dismiss|schedule|resolve
 ```
 
-`pause` keeps the run resumable. `stop` cancels further work and keeps changes, logs and records.
-Neither resets the branch or deletes the worktree, and neither writes anything but the run's control
-columns, so a coordinator's progress persisted after the command read the run is never rewound. A
+`pause` keeps the run resumable. `stop` cancels further work and keeps logs and records; the worktree
+of a stopped run goes the way of any finished run's (section 33). Pausing and stopping write only the
+run's control columns, so a coordinator's progress persisted after the command read the run is never rewound. A
 finished run (complete, failed, cancelled) is never paused or stopped again; both commands report the
 state they found instead, so a stopped run can never come back into the active set.
 
@@ -202,6 +203,8 @@ The coordinator:
    changes preserved; it is never reset automatically.
 5. Runs the registered prepare step; provisioning is idempotent.
 6. Checks branch and tree state between phases.
+7. Removes the worktree when the run reaches a terminal state, unless something in it may exist nowhere
+   else (section 33).
 
 Mechanical guards, because a worktree is a workspace and a prompt is a wish:
 
@@ -837,7 +840,9 @@ review_loop/
 │   └── trailers.py        forbidden commit trailer detection
 ├── services/          orchestration; imports engine, types, repositories, and adapter Protocols
 │   ├── run_coordinator.py phase state machine, A to G, one function per phase
-│   ├── workspace.py       worktree lifecycle and clean-tree checks through GitClient
+│   ├── workspace.py       worktree preparation and clean-tree checks through GitClient
+│   ├── cleanup.py         what a finished run gives back: worktree, teardown, transcripts
+│   ├── sweep.py           the same for every pull request whose run missed it; behind `clean`
 │   ├── context_packet.py  assembles what a phase receives
 │   ├── verification.py    runs configured checks through ProcessRunner; records evidence
 │   ├── publication.py     outbox: record intent, perform, record receipt, reconcile
@@ -846,6 +851,7 @@ review_loop/
 │   ├── github_gh.py       GitHubGateway over the gh CLI (REST and GraphQL, paginated)
 │   ├── git_cli.py         GitClient over the git binary
 │   ├── process.py         ProcessRunner: argv, cwd, env, timeout, process-group kill, captured output
+│   ├── claude_transcripts.py  TranscriptStore over ~/.claude/projects
 │   ├── agents/codex.py    AgentAdapter for codex exec
 │   ├── agents/claude.py   AgentAdapter for claude -p
 │   ├── notify/macos.py    Notifier for the Mac
@@ -872,8 +878,9 @@ fakes:
 |---|---|
 | `AgentAdapter` | `run(PhaseRequest) -> Result[PhaseOutput, AgentFailure]` |
 | `GitHubGateway` | `fetch_pull`, `fetch_discussion`, `post_review`, `reply`, `post_comment`, `edit_comment`, `resolve_thread`, `find_post_by_marker` |
-| `GitClient` | `fetch`, `worktree_add`, `is_clean`, `reset_hard`, `diff`, `changed_files`, `blob_at`, `commit`, `push_guarded` |
+| `GitClient` | `fetch`, `worktree_add`, `worktree_remove`, `is_clean`, `reset_hard`, `diff`, `changed_files`, `blob_at`, `commit`, `push_guarded` |
 | `ProcessRunner` | `run(argv, cwd, env, timeout, stdin) -> CompletedRun` |
+| `TranscriptStore` | `measure(cwd, session_ids)`, `remove(cwd, session_ids)` |
 | `Notifier` | `notify(Event)` |
 | `Clock` | `now()` |
 
@@ -965,7 +972,7 @@ rewritten. Layers: E engine, S service, A adapter, R repository, C config or cli
 12. S: a dirty tree at phase start pauses the run with `workspace_dirty` and changes nothing.
 13. S: an outbox entry is written before the gateway is called and the receipt after.
 14. S: on restart, an entry with no receipt is reconciled by marker search before any re-send.
-15. S: `pause` keeps the run resumable; `stop` ends it and keeps the worktree.
+15. S: `pause` keeps the run resumable; `stop` ends it and keeps its records.
 16. C: `status` and `show` render from the database with no adapter constructed.
 17. E: the import scan fails on an `engine` module that imports outside `engine` or `types`.
 
@@ -1228,3 +1235,50 @@ was already dirty, or ignored files. `agy` and `opencode` load MCP servers from 
 settings. Both adapters were written from the CLIs' published docs (the `agy` headless reference; a
 community reference for opencode's `--format json` events) and tested offline only; the first
 inspect-only run with each is their Milestone 0.
+
+## 33. What a finished run gives back (2026-12-29)
+
+Every run used to leave behind its worktree, the transcripts of its Claude sessions and its pull request's
+test database. In three months that came to about 400 worktrees and 18 GB of transcripts on one machine.
+Now a run that completes, fails or is stopped cleans up while its coordinator still holds the lock:
+
+- **The worktree goes only when nothing in it would be lost.** With no edits, and at a commit the pull
+  request has, it is removed. When its content is exactly what the loop's own fix left, whether the fix
+  finished or was cut short, the difference is saved as a patch in the run directory first; the loop
+  knows its own content by the tree hash it recorded. A person's edits, another branch, and verified
+  commits that `push_verified_fixes = false` held back keep the worktree, and the run records the reason.
+- **What git would not report keeps the worktree.** `git status` says nothing about a change to a file
+  marked skip-worktree or assume-unchanged, and a tree hash holds only the commit of a submodule or of a
+  clone inside the worktree. Work there would be deleted unnoticed, so a worktree with any of these stays.
+  Where the prepare step initialises submodules, that is every worktree. One that someone locked with
+  `git worktree lock` stays as well.
+- **A paused run keeps its worktree**, because `resume` continues in it.
+- **Another run on the same pull request prepares a new worktree.** That happened after 13% of finished
+  runs, and costs about ten seconds each time.
+- **Teardown runs first, inside the worktree.** `workspace.teardown` lists commands the way `prepare`
+  does, with the same environment. A failure keeps the worktree, so the next `clean` can try again. The
+  commands can take minutes, and a person can save a file meanwhile, so the worktree is judged again when
+  they are done. If it has to stay after all, the reason says its teardown has already run. The scripts
+  get the protection the prepare scripts have: a pull request that changes one pauses with
+  `scripts_changed`, and `doctor` checks that they exist.
+- **Transcripts are deleted by session id**, and only from the folder Claude Code named after the
+  worktree. `claude purge` was ruled out, because it also deletes sessions the loop never started and the
+  main checkout's entry in `~/.claude.json`.
+- **The folder moves aside before it is deleted.** Deleting a large dependency folder takes several
+  seconds. Renaming it to `.removing/` beside the worktree takes one step, so a deletion that is
+  interrupted never leaves half a worktree where the next run would look. The outcome is recorded before
+  the deletion starts, and the next cleanup of that pull request deletes the rest.
+- **Adding a worktree first drops git's record of one that is gone.** A cleanup killed right after the
+  rename, or a folder someone deleted by hand, leaves that record, and git then refuses to add the
+  worktree again.
+- **`clean` visits every pull request that ever had a run** and applies the same rules under the same
+  lock. It first stops an unfinished run whose pull request has closed. It asks GitHub about that before
+  it takes the lock, because a detached coordinator tries the lock only once. A folder in the worktree
+  root that belongs to no recorded run is listed and left alone. `--dry-run` makes the same decisions.
+- **A cleanup that breaks does not change how the run ended.** The error goes to stderr, which is the
+  coordinator's log in a detached run, and the next `clean` tries again.
+- **`wait` returns after the cleanup**, so its closing lines can say what happened to the worktree.
+
+Residuals: files git ignores are deleted without being looked at. Codex's session files, Claude
+transcripts no run recorded, and the `review-loop/pr-<n>` branches stay. An inspect-only run ends paused,
+so its worktree stays until someone stops the run, or runs `clean` after the pull request has closed.

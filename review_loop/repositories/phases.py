@@ -22,3 +22,10 @@ def finish_attempt(conn: sqlite3.Connection, attempt_id: int, status: str, ended
 def count_attempts(conn: sqlite3.Connection, run_id: str, phase: str, pass_no: int) -> int:
     return int(conn.execute("select count(*) from phase_attempts where run_id = ? and phase = ? and pass_no = ?",
                             (run_id, phase, pass_no)).fetchone()[0])
+
+
+def session_ids(conn: sqlite3.Connection, repo: str, pr_number: int) -> set[str]:
+    """Every agent session the loop started for one pull request, across its runs."""
+    rows = conn.execute("select distinct session_id from phase_attempts join runs on runs.id = phase_attempts.run_id "
+                        "where repo = ? and pr_number = ? and session_id != ''", (repo, pr_number))
+    return {row[0] for row in rows}

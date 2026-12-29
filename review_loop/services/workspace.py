@@ -62,10 +62,7 @@ def prepare_workspace(run: Run, repo: RepositoryConfig, *, git: GitClient, proce
         if not git.is_clean(path):
             if not loop_tree or discarded_patch_path is None or git.working_tree_hash(path) != loop_tree:
                 return Err(WorkspaceProblem.DIRTY)
-            discarded_patch_path.parent.mkdir(parents=True, exist_ok=True)
-            git.write_patch(path, git.head_sha(path), loop_tree, str(discarded_patch_path))
-            if on_discard is not None:
-                on_discard(str(discarded_patch_path))
+            save_as_patch(git, path, git.head_sha(path), loop_tree, discarded_patch_path, on_discard)
             git.stage_all_and_tree_hash(path)  # staged, the fix's new files are removed by the reset as well
             discarded = str(discarded_patch_path)
         elif git.head_sha(path) != run.head_sha and not _owned_commit(git, path, run.head_sha, own_heads, loop_tree):
@@ -75,12 +72,20 @@ def prepare_workspace(run: Run, repo: RepositoryConfig, *, git: GitClient, proce
         git.worktree_add(str(repo.local_path), path, branch, run.head_sha)
     git.set_worktree_push_url(path, "origin", "DISABLED")
     env = sanitize_env(base_env, repo.workspace.sanitize_env, str(ensure_shims(state_dir)), repo.workspace.env, str(run.pr_number))
-    prepared, log = _run_prepare(prepare_commands(repo, changed_paths), process, path, env, timeout_seconds)
+    prepared, log = run_commands(prepare_commands(repo, changed_paths), process, path, env, timeout_seconds)
     if log_path is not None:
         log_path.write_text(log)
     if not prepared:
         return Err(WorkspaceProblem.PREPARE_FAILED)
     return Ok(WorkspaceReady(path=path, local_branch=branch, env=env, discarded_patch=discarded))
+
+
+def save_as_patch(git: GitClient, path: str, base: str, tree: str, destination: Path, on_saved: Callable[[str], None] | None) -> None:
+    """Keep the loop's own fix, from `base` to `tree`. `on_saved` records the receipt before the caller changes the worktree."""
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    git.write_patch(path, base, tree, str(destination))
+    if on_saved is not None:
+        on_saved(str(destination))
 
 
 def _owned_commit(git: GitClient, path: str, adopted_head: str, own_heads: Collection[str], loop_tree: str) -> bool:
@@ -91,7 +96,7 @@ def _owned_commit(git: GitClient, path: str, adopted_head: str, own_heads: Colle
     return git.is_ancestor(path, head, adopted_head)
 
 
-def _run_prepare(commands: list[list[str]], process: ProcessRunner, cwd: str, env: dict[str, str], timeout_seconds: int) -> tuple[bool, str]:
+def run_commands(commands: list[list[str]], process: ProcessRunner, cwd: str, env: dict[str, str], timeout_seconds: int) -> tuple[bool, str]:
     """The first failure ends the sequence; the log keeps one block per command that ran, in the shape verification logs use,
     so an operator can read a paused run without rerunning the setup by hand."""
     blocks: list[str] = []
@@ -125,8 +130,12 @@ def ensure_shims(state_dir: Path) -> Path:
 
 def registered_script_files(repo: RepositoryConfig) -> set[str]:
     """Files the registered commands execute from the checkout; a PR or a fix that changes them is not trusted."""
-    commands = (list(repo.workspace.prepare) + list(repo.verification.required) + list(repo.verification.fallback)
-                + list(repo.verification.format))
+    commands = (list(repo.workspace.prepare) + list(repo.workspace.teardown) + list(repo.verification.required)
+                + list(repo.verification.fallback) + list(repo.verification.format))
     for extra in repo.workspace.prepare_when_paths_match.values():
         commands.extend(extra)
+    return script_files(commands)
+
+
+def script_files(commands: list[list[str]]) -> set[str]:
     return {argument for command in commands for argument in command[:2] if "/" in argument}

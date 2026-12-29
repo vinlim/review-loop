@@ -39,7 +39,7 @@ def _transcripts(projects_dir: Path, roots: list[str]) -> list[Path]:
     A worktree inside a root starts with the root's name; so can an unrelated checkout, which the cwd check rules out."""
     if not roots:
         return list(projects_dir.glob("*/*.jsonl"))
-    names = [_project_name(root) for root in roots]
+    names = [project_name(root) for root in roots]
     if own_name := os.environ.get("CLAUDE_CODE_PROJECT_DIR_NAME"):  # Claude Code can be told to use this name instead
         names.append(own_name)
     # A case-insensitive volume keeps a directory's first spelling after the folder is renamed, so case is ignored.
@@ -47,7 +47,7 @@ def _transcripts(projects_dir: Path, roots: list[str]) -> list[Path]:
     return [path for directory in projects_dir.glob("*") if f"{directory.name}-".lower().startswith(starts) for path in directory.glob("*.jsonl")]
 
 
-def _project_name(path: str) -> str:
+def project_name(path: str) -> str:
     """Claude Code's rule: every UTF-16 unit that is not a letter or digit becomes a dash. A name over 200 long is cut there and gets a hash."""
     return re.sub(r"[^A-Za-z0-9]", lambda character: "--" if character[0] > "\uffff" else "-", path)[:200]
 

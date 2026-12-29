@@ -104,6 +104,16 @@ def list_runs(conn: sqlite3.Connection) -> list[Run]:
     return [_from_row(row) for row in rows]
 
 
+def list_pulls(conn: sqlite3.Connection) -> list[tuple[str, int]]:
+    """Every repository and pull request number that has had a run."""
+    return [(row[0], row[1]) for row in conn.execute("select distinct repo, pr_number from runs order by repo, pr_number")]
+
+
+def list_runs_of_pull(conn: sqlite3.Connection, repo: str, pr_number: int) -> list[Run]:
+    rows = conn.execute(f"select {_COLUMNS} from runs where repo = ? and pr_number = ? order by created_at desc", (repo, pr_number))
+    return [_from_row(row) for row in rows]
+
+
 def _row_values(run: Run) -> tuple:
     return (
         run.id, run.repo, run.pr_number, run.pr_url, run.pr_author, run.head_ref, run.base_ref, run.head_sha,

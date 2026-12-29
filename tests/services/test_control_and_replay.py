@@ -1,6 +1,8 @@
 """Findings about control state and replay: pause from outside, stale PR state before an effect, receipts after crashes."""
 from pathlib import Path
 
+import pytest
+
 from review_loop.config.settings import PublicationConfig
 from review_loop.repositories import outbox as outbox_repo
 from review_loop.repositories import runs as runs_repo
@@ -527,8 +529,10 @@ def test_a_crash_while_recording_the_push_leaves_findings_and_run_untouched_toge
     original = runs_repo.save_run_keeping_control
 
     def die_after_the_checkpoint_write(conn, current):
-        original(conn, current)  # the statement itself lands
-        raise RuntimeError("the coordinator lost power right after writing the run's progress")
+        row = original(conn, current)  # the statement itself lands
+        if h.git.pushes:
+            raise RuntimeError("the coordinator lost power right after writing the run's progress")
+        return row
 
     monkeypatch.setattr(runs_repo, "save_run_keeping_control", die_after_the_checkpoint_write)
     with pytest.raises(RuntimeError):
@@ -941,3 +945,112 @@ def test_a_run_without_a_snapshot_whose_worktree_is_at_its_own_head_is_still_res
     run = step(h.deps, resumed)
 
     assert run.state == RunState.REVIEWING and ("reset_hard", run.worktree_path, "e" * 40) in h.git.calls
+
+
+# --- a stop during a fix leaves the loop's own tree on record ------------------------------------------------------
+
+def test_a_stop_that_lands_during_a_fix_keeps_the_tree_the_fix_left_on_record(settings, tmp_path):
+    from tests.services.test_coordinator_m3 import to_fixing
+
+    h = harness(settings, tmp_path)
+    run = to_fixing(h)
+    h.author.reply(FIX)
+    h.author.on_run = lambda request: run_control.stop(h.conn, runs_repo.get_run(h.conn, run.id), FakeClock())
+    h.git.working_trees[run.worktree_path] = "f" * 40
+
+    final = step(h.deps, run)
+
+    assert final.state == RunState.CANCELLED and final.extra["fix_tree"] == "f" * 40
+
+
+def test_a_pause_that_lands_during_a_repair_never_makes_the_resume_run_another_one_on_top_of_it(settings, tmp_path):
+    from tests.services.test_coordinator_m3 import to_fixing
+
+    h = harness(settings, tmp_path)
+    run = to_fixing(h)
+    run.extra["verify_failure_pass_1"] = "1 failed"
+    runs_repo.save_run(h.conn, run)
+    h.author.reply(FIX)
+
+    def repair_while_a_person_pauses(request):
+        h.git.working_trees[run.worktree_path] = "f" * 40
+        run_control.pause_by_hand(h.conn, runs_repo.get_run(h.conn, run.id), FakeClock())
+
+    h.author.on_run = repair_while_a_person_pauses
+    paused = step(h.deps, run)
+    repairs = len(h.author.requests)
+
+    resumed = step(h.deps, run_control.resume(h.conn, runs_repo.get_run(h.conn, run.id), FakeClock()).value)
+
+    assert (resumed.state, resumed.pause_reason) == (RunState.PAUSED, PauseReason.WORKSPACE_DIRTY) and len(h.author.requests) == repairs
+    assert paused.extra["fix_tree"] == "f" * 40, "a stop from here can still save it"
+
+
+def test_a_stop_that_lands_during_verification_keeps_the_formatted_tree_on_record(settings, tmp_path):
+    from tests.services.test_coordinator_m3 import to_verifying
+
+    h = harness(settings, tmp_path)
+    run = to_verifying(h)
+    h.process.scripts.clear()
+    h.process.script([".claude/run-tests.sh", "changed"], exit_code=1, stdout="FAILED")
+    h.process.on_run = lambda call: run_control.stop(h.conn, runs_repo.get_run(h.conn, run.id), FakeClock())
+    h.git.tree_hashes = ["d" * 40, "d" * 40]  # the formatter rewrote what the fix left
+
+    final = step(h.deps, run)
+
+    assert final.state == RunState.CANCELLED and final.extra["loop_tree"] == "d" * 40
+
+
+def test_a_repair_that_fails_partway_is_on_record_for_the_cleanup_while_a_resume_still_refuses_the_half_edited_worktree(settings, tmp_path):
+    from review_loop.types.agents import AgentError, AgentFailure
+    from tests.services.test_coordinator_m3 import to_fixing
+
+    h = harness(settings, tmp_path)
+    run = to_fixing(h)
+    run.extra["verify_failure_pass_1"] = "1 failed"
+    h.author.fail(AgentError(AgentFailure.USAGE_LIMIT, "limit reached"))
+
+    def half_edit(request):
+        h.git.working_trees[run.worktree_path] = "f" * 40
+
+    h.author.on_run = half_edit
+    paused = step(h.deps, run)
+
+    assert (paused.state, paused.pause_reason) == (RunState.PAUSED, PauseReason.USAGE_LIMIT)
+    assert paused.extra["fix_tree"] == "f" * 40 and paused.extra["loop_tree"] == "t" * 40
+    resumed = run_control.resume(h.conn, paused, FakeClock()).value
+    assert step(h.deps, resumed).pause_reason == PauseReason.WORKSPACE_DIRTY
+
+
+def test_a_stop_that_lands_during_a_failing_fix_keeps_its_tree_on_record_too(settings, tmp_path):
+    from review_loop.types.agents import AgentError, AgentFailure
+    from tests.services.test_coordinator_m3 import to_fixing
+
+    h = harness(settings, tmp_path)
+    run = to_fixing(h)
+    h.author.fail(AgentError(AgentFailure.TIMEOUT, "killed"))
+    h.author.on_run = lambda request: run_control.stop(h.conn, runs_repo.get_run(h.conn, run.id), FakeClock())
+    h.git.working_trees[run.worktree_path] = "f" * 40
+
+    final = step(h.deps, run)
+
+    assert final.state == RunState.CANCELLED and final.extra["fix_tree"] == "f" * 40
+
+
+@pytest.mark.parametrize("failure", [RuntimeError("git add -A failed (exit 128): fatal: unable to stat 'app.py'"),
+                                     OSError(28, "No space left on device")])
+def test_a_worktree_that_cannot_be_read_never_hides_why_the_fix_failed(settings, tmp_path, failure):
+    from review_loop.types.agents import AgentError, AgentFailure
+    from tests.services.test_coordinator_m3 import to_fixing
+
+    h = harness(settings, tmp_path)
+    run = to_fixing(h)
+    h.author.fail(AgentError(AgentFailure.USAGE_LIMIT, "limit reached"))
+
+    def unreadable(path):
+        raise failure
+
+    h.git.working_tree_hash = unreadable
+    paused = step(h.deps, run)
+
+    assert (paused.state, paused.pause_reason) == (RunState.PAUSED, PauseReason.USAGE_LIMIT) and "fix_tree" not in paused.extra

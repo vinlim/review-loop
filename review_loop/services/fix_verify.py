@@ -17,7 +17,7 @@ from review_loop.repositories import runs as runs_repo
 from review_loop.repositories import verification as verification_repo
 from review_loop.services.phase_support import (
     Deps, apply_events, author_resume, decisions, events_by_finding, instruction_files, keep_author_session, now, pass_dir, pause,
-    project_env, pull_values, ref, remote_head, repo, request, run_agent, save, template, transaction, verification_lines,
+    project_env, pull_values, record_progress, ref, remote_head, repo, request, run_agent, save, template, transaction, verification_lines,
 )
 from review_loop.services.pytest_checks import pytest_check_env
 from review_loop.services.workspace import registered_script_files
@@ -41,12 +41,23 @@ def phase_fix(deps: Deps, run: Run) -> Run:
     phase_request = request(deps, repo_config, run, "fix", prompt, "fix", directory / f"fix-{attempt}", "write",
                             repo_config.review.author_model, repo_config.review.author_effort, resume=author_resume(run, repo_config))
     outcome = run_agent(deps, run, repo_config.review.author, phase_request, run.pass_no, state=RunState.FIXING)
+    _record_fix_tree(deps, run)
     if not outcome.ok:
         return pause(deps, run, outcome.error)
     keep_author_session(run, repo_config, outcome.value.session_id)
     _record_fix_output(deps, run, outcome.value.data, accepted)
     run.extra["loop_tree"] = deps.git.working_tree_hash(run.worktree_path)  # what preparation may discard as the loop's own
     return save(deps, run, RunState.VERIFYING)
+
+
+def _record_fix_tree(deps: Deps, run: Run) -> None:
+    """What the author left, finished or cut off, so that cleanup knows it for the loop's own whatever happens next. Kept apart
+    from loop_tree, so a resume after a pause or a failure still refuses to start another fix on top of it."""
+    try:
+        run.extra["fix_tree"] = deps.git.working_tree_hash(run.worktree_path)
+    except (RuntimeError, OSError):  # unreadable, so cleanup keeps the worktree; how the fix went is what the run has to say
+        return
+    record_progress(deps, run)
 
 
 def _fix_prompt(deps: Deps, run: Run, repo_config, directory, accepted) -> str:
@@ -116,6 +127,7 @@ def phase_verify(deps: Deps, run: Run) -> Run:
         run.extra["checks_failure"] = {"log": str(log_path), "excerpt": failure_excerpt(checks.blocks)}
     else:
         run.extra.pop("checks_failure", None)
+    record_progress(deps, run)
     if checks.status == "tree_changed":
         return pause(deps, run, PauseReason.UNEXPECTED_COMMIT, resume_state=RunState.VERIFYING)
     if checks.status == "unavailable":

@@ -25,6 +25,7 @@ from review_loop.services import run_control
 from review_loop.services.workspace import ensure_shims
 from review_loop.types.agents import AGENT_PROFILES, AgentError, AgentFailure, PhaseOutput, PhaseRequest
 from review_loop.types.findings import Finding
+from review_loop.types.protocols import TranscriptStore
 from review_loop.types.pull_request import PullRef, PullRequest
 from review_loop.types.result import Err, Ok, Result
 from review_loop.types.run import Outcome, PauseReason, Run, RunState
@@ -49,6 +50,7 @@ class Deps:
     base_env: dict[str, str]
     runs_dir: Path
     find_author_session: Callable[[str, str, str], str]
+    transcripts: TranscriptStore
     inspect_only: bool = False
     notifier: Any = None
     extra: dict[str, Any] = field(default_factory=dict)
@@ -298,6 +300,34 @@ def save(deps: Deps, run: Run, state: RunState) -> Run:
     if runs_repo.save_run_unless_controlled(deps.conn, run):
         return run
     return runs_repo.get_run(deps.conn, run.id) or run
+
+
+def record_progress(deps: Deps, run: Run) -> None:
+    """Persist what the run did without moving it: written whatever a person did meanwhile, and a stop or pause that landed stands."""
+    run.updated_at = now(deps)
+    runs_repo.save_run_keeping_control(deps.conn, run)
+
+
+def next_log_path(deps: Deps, run: Run, name: str) -> Path:
+    """Preparation and teardown belong to no pass and can repeat, so their logs are numbered at run level."""
+    directory = deps.runs_dir / run.id
+    directory.mkdir(parents=True, exist_ok=True)
+    return directory / f"{name}-{len(list(directory.glob(f'{name}-*.log'))) + 1}.log"
+
+
+def discarded_patch_path(deps: Deps, run: Run) -> Path:
+    """A name no patch on disk holds, so a discard never overwrites an earlier one, even one whose receipt was lost."""
+    directory = deps.runs_dir / run.id
+    number = 1
+    while (directory / f"discarded-fix-{number}.patch").exists():
+        number += 1
+    return directory / f"discarded-fix-{number}.patch"
+
+
+def record_discarded(deps: Deps, run: Run, path: str) -> None:
+    """Written as progress before the worktree is reset, so a command that fails afterwards cannot lose it."""
+    run.extra["discarded_fix_patches"] = run.extra.get("discarded_fix_patches", []) + [path]
+    record_progress(deps, run)
 
 
 def externally_controlled(persisted: Run) -> bool:

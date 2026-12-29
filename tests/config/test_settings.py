@@ -319,3 +319,10 @@ def test_a_verification_fallback_reaches_the_settings_and_is_empty_when_unset(tm
     path = write(tmp_path, MINIMAL + 'fallback = [[".claude/run-tests.sh", "full"]]\n')
 
     assert load_settings(path).repositories["webapp"].verification.fallback == [[".claude/run-tests.sh", "full"]]
+
+
+def test_teardown_commands_reach_the_settings_and_are_empty_when_unset(tmp_path):
+    configured = with_line("repositories.webapp.workspace", 'teardown = [["bash", ".claude/worktree-teardown.sh"]]')
+
+    assert load_settings(write(tmp_path, configured)).repositories["webapp"].workspace.teardown == [["bash", ".claude/worktree-teardown.sh"]]
+    assert load_settings(write(tmp_path, MINIMAL)).repositories["webapp"].workspace.teardown == []

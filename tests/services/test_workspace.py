@@ -311,3 +311,14 @@ def test_without_a_snapshot_a_clean_worktree_is_reset_only_from_a_commit_the_run
     assert own_commit.ok and reset
     foreign, reset = prepare_from("u" * 40)
     assert not foreign.ok and foreign.error == WorkspaceProblem.UNEXPECTED_COMMIT and not reset
+
+
+def test_a_teardown_script_counts_as_a_registered_script(settings):
+    import dataclasses
+
+    from review_loop.services.workspace import registered_script_files
+
+    repo = settings.repositories["webapp"]
+    repo = dataclasses.replace(repo, workspace=dataclasses.replace(repo.workspace, teardown=[["bash", ".claude/worktree-teardown.sh"]]))
+
+    assert ".claude/worktree-teardown.sh" in registered_script_files(repo)

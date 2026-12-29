@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+from review_loop.services.cleanup import Cleanup, WorktreeFate
 from review_loop.types.run import AgentChoice, PauseReason, Run, RunState
 
 PREPARE_TAIL_LINES = 20
+WOULD = {"removed": "would remove", "kept": "would keep", "stopped": "would stop"}
 
 
 def render_status(runs: list[Run], unattended: set[str] = frozenset(), finishing: set[str] = frozenset()) -> str:
@@ -35,7 +37,7 @@ def render_show(run: Run, findings: list, configured: dict[str, AgentChoice] | N
         "versions: " + (", ".join(f"{name} {version}" for name, version in sorted(run.versions.items())) or "none recorded"),
         f"agents: {_agents(run.agents)}",
         *([f"agents in config now: {_agents(configured)}"] if configured and configured != run.agents else []),
-        f"worktree: {run.worktree_path or 'not prepared'}",
+        f"worktree: {run.worktree_path or 'not prepared'}{_worktree_fate(run)}",
         *_prepare_failure_lines(run),
         *_coordinator_failure_lines(run),
         *_preflight_failure_lines(run),
@@ -48,6 +50,57 @@ def render_show(run: Run, findings: list, configured: dict[str, AgentChoice] | N
     for finding in findings:
         lines.append(f"{finding.id} [{finding.severity}] {finding.state}: {finding.title} ({finding.file}:{finding.line})")
     return "\n".join(lines)
+
+
+def worktree_line(run: Run) -> str:
+    """Where a finished run's worktree went; "" for a run that had none and for one not cleaned up yet."""
+    cleanup = run.extra.get("worktree_cleanup")
+    if not cleanup:
+        return ""
+    return f"worktree {cleanup['status']}: {run.worktree_path}" + (f" ({cleanup['detail']})" if cleanup["detail"] else "")
+
+
+def _worktree_fate(run: Run) -> str:
+    cleanup = run.extra.get("worktree_cleanup")
+    return f" ({': '.join(filter(None, [cleanup['status'], cleanup['detail']]))})" if cleanup else ""
+
+
+def sweep_lines(result: Cleanup, dry_run: bool) -> list[str]:
+    lines = [f"{_verb('stopped', dry_run)} {result.stopped_run}: its pull request is closed"] if result.stopped_run else []
+    if result.worktree != WorktreeFate.NONE:
+        lines.append(f"{_verb(result.worktree.value, dry_run)} {result.path}" + (f" ({result.detail})" if result.detail else ""))
+    elif result.detail:
+        lines.append(f"no worktree at {result.path}, but {result.detail}")
+    return lines
+
+
+def sweep_total(results: list[Cleanup], dry_run: bool) -> str:
+    if not results:
+        return "nothing to clean up"
+    fates = [result.worktree for result in results]
+    transcripts = sum(result.transcripts.count for result in results)
+    size = f" ({_size(sum(result.transcripts.bytes for result in results))})" if transcripts else ""
+    return (f"{_verb('removed', dry_run)} {_count(fates.count(WorktreeFate.REMOVED), 'worktree')} and {_count(transcripts, 'transcript')}{size}; "
+            f"{_verb('kept', dry_run)} {_count(fates.count(WorktreeFate.KEPT), 'worktree')}")
+
+
+def _verb(done: str, dry_run: bool) -> str:
+    return WOULD[done] if dry_run else done
+
+
+def _count(number: int, noun: str) -> str:
+    return f"{number} {noun}{'' if number == 1 else 's'}"
+
+
+def _size(count: int) -> str:
+    if count < 1000:
+        return f"{count} bytes"
+    size = float(count)
+    for unit in ("KB", "MB", "GB"):
+        size /= 1000
+        if size < 1000:
+            break
+    return f"{size:.1f} {unit}"
 
 
 def _agents(choices: dict[str, AgentChoice]) -> str:

@@ -30,6 +30,7 @@ class WorkspaceConfig:
     prepare_when_paths_match: dict[str, list[list[str]]] = field(default_factory=dict)
     sanitize_env: list[str] = field(default_factory=list)
     env: dict[str, str] = field(default_factory=dict)  # set after sanitize_env strips; "{pr}" becomes the pull request number
+    teardown: list[list[str]] = field(default_factory=list)  # runs in the worktree before a finished run gives it up
 
 
 @dataclass(frozen=True)
@@ -137,6 +138,7 @@ def _workspace(reader: _Reader, workspace: dict[str, Any], prefix: str) -> Works
                                      for pattern in by_path},
         "sanitize_env": reader.string_list(workspace, "sanitize_env", prefix, default=[]),
         "env": reader.string_table(workspace, "env", prefix, default={}),
+        "teardown": reader.commands(workspace, "teardown", prefix, default=[]),
     }
     reader.reject_unknown(workspace, values, prefix)
     return WorkspaceConfig(**values)

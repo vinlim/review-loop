@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 from review_loop.types.protocols import ProcessRunner
@@ -32,10 +33,42 @@ class GitCli:
         return (Path(path) / ".git").exists()
 
     def worktree_add(self, repo_path: str, path: str, branch: str, start_point: str) -> None:
+        if not Path(path).exists():
+            # A folder that went without git leaves its record behind, and git then refuses to add the worktree again. Usually
+            # there is none to drop, which git reports as a failure.
+            self.process.run(["git", "worktree", "remove", path], cwd=repo_path, env=self.env, timeout_seconds=self.timeout_seconds)
         self._git(repo_path, "worktree", "add", "-B", branch, path, start_point)
 
+    def worktree_remove(self, repo_path: str, path: str, aside: str) -> None:
+        """The folder moves in one step, so nothing half deleted ever stands at `path`; if git then refuses, it moves back."""
+        Path(path).rename(aside)
+        try:
+            self._git(repo_path, "worktree", "remove", path)  # the folder is no longer there, so this only drops git's record
+        except (RuntimeError, OSError):
+            Path(aside).rename(path)
+            raise
+
+    def worktree_locked(self, path: str) -> bool:
+        return (Path(path) / self._git(path, "rev-parse", "--git-path", "locked")).exists()
+
     def is_clean(self, path: str) -> bool:
-        return self._git(path, "status", "--porcelain") == ""
+        # Said outright, because a person's settings can make status leave untracked files out.
+        return self._git(path, "status", "--porcelain", "--untracked-files=normal") == ""
+
+    def blind_spots(self, path: str) -> list[str]:
+        """Files marked skip-worktree or assume-unchanged, and other repositories inside the worktree: initialised submodules,
+        and clones git does not ignore."""
+        flagged, submodules = [], []
+        for entry in _names(self._git_raw(path, "ls-files", "-v", "--stage", "-z")):
+            attributes, name = entry.split("\t", 1)
+            tag, mode, *_ = attributes.split()
+            if mode == "160000":
+                submodules += [name] if (Path(path) / name / ".git").exists() else []
+            elif (tag == "S" or tag.islower()) and os.path.lexists(Path(path) / name):  # a sparse checkout flags what it leaves out
+                flagged.append(name)
+        clones = [name for name in _names(self._git_raw(path, "ls-files", "--others", "--exclude-standard", "-z")) if name.endswith("/")]
+        stored = Path(path) / self._git(path, "rev-parse", "--git-path", "modules")  # a submodule's branches outlive its deinit
+        return flagged + clones + (submodules or ([str(stored)] if stored.is_dir() else []))
 
     def reset_hard(self, path: str, sha: str) -> None:
         self._git(path, "reset", "--hard", "--quiet", sha)
@@ -61,9 +94,14 @@ class GitCli:
         return self._git(repo_path, "diff", f"{base}..{head}") + "\n"
 
     def write_patch(self, path: str, base: str, tree: str, destination: str) -> None:
-        """Written by git itself, so nothing strips a trailing blank context line or rewrites line endings."""
-        self._git_raw(path, "diff", "--no-color", "--binary", "--full-index", "--no-ext-diff", "--no-textconv",
-                      "--src-prefix=a/", "--dst-prefix=b/", f"--output={Path(destination).resolve()}", base, tree, "--")
+        """Written by git itself, so nothing strips a trailing blank context line or rewrites line endings. It writes to stdout,
+        because git exits 0 even when `--output` ran out of disk space and left the patch cut short."""
+        try:
+            self._git_raw(path, "diff", "--no-color", "--binary", "--full-index", "--no-ext-diff", "--no-textconv",
+                          "--src-prefix=a/", "--dst-prefix=b/", base, tree, "--", stdout_path=str(Path(destination).resolve()))
+        except RuntimeError:
+            Path(destination).unlink(missing_ok=True)
+            raise
 
     def log_between(self, repo_path: str, base: str, head: str) -> list[str]:
         lines = self._git(repo_path, "log", "--format=%H %s", f"{base}..{head}").splitlines()
@@ -155,8 +193,8 @@ class GitCli:
     def _git(self, cwd: str, *args: str) -> str:
         return self._git_raw(cwd, *args).strip()
 
-    def _git_raw(self, cwd: str, *args: str) -> str:
-        completed = self.process.run(["git", *args], cwd=cwd, env=self.env, timeout_seconds=self.timeout_seconds)
+    def _git_raw(self, cwd: str, *args: str, stdout_path: str | None = None) -> str:
+        completed = self.process.run(["git", *args], cwd=cwd, env=self.env, timeout_seconds=self.timeout_seconds, stdout_path=stdout_path)
         if completed.exit_code != 0:
             raise RuntimeError(f"git {' '.join(args)} in {cwd} failed (exit {completed.exit_code}): {completed.stderr.strip()}")
         return completed.stdout

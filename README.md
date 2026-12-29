@@ -28,8 +28,8 @@ commands run and their result stands in place of the required ones; a failure or
 over, and a check that ran nothing is never a pass. A pytest check runs with the
 worktree, and the import roots its pytest configuration declares, leading `PYTHONPATH`, so the processes it
 starts resolve the project as pytest does: from the worktree. Everything the tool produces lives under
-`~/.review-loop/`: `state.db`, `runs/<run-id>/` (packets, prompts, agent outputs, prepare and
-verification logs, `report.md`), `worktrees/`, `logs/`. The directory is created private to your
+`~/.review-loop/`: `state.db`, `runs/<run-id>/` (packets, prompts, agent outputs, prepare,
+verification and teardown logs, patches of unfinished fixes, `report.md`), `worktrees/`, `logs/`. The directory is created private to your
 account, and `doctor` fails when other accounts can read it.
 
 A registered repository needs per-worktree config, because each tool worktree keeps its push lock in
@@ -39,7 +39,8 @@ its own config file, out of the shared `.git/config` every checkout reads. Turn 
 A repository's `workspace.sanitize_env` patterns strip more variables from the environment every
 prepare command, check and agent runs in, and `workspace.env` sets values after that strip, with
 `{pr}` replaced by the pull request number. `env = { DB_DATABASE = "app_test_{pr}" }` gives each pull
-request's worktree its own test database, which a prepare command can create. A configured value
+request's worktree its own test database, which a prepare command can create and a teardown command
+can drop (see [When a run ends](#when-a-run-ends)). A configured value
 cannot change `PATH` or the git and `gh` guards. A value for a name the tool always strips, such as
 `GH_TOKEN` or `DB_PASSWORD`, is dropped.
 
@@ -53,11 +54,12 @@ review-loop start <pr url> --inspect-only                                  # rev
 review-loop status | show <run-id> | pause <run-id> | resume <run-id> [--detach] | stop <run-id>
 review-loop inbox list | show <id> | dismiss <id> --reason … | schedule <id> --reference … | resolve <id> --reference …
 review-loop align <run-id> --file decision.md                              # optional override, never required
+review-loop clean [--dry-run]                                              # remove what earlier runs left behind
 review-loop backup | restore <archive>
 ```
 
 Inspect-only is a property of the run, fixed at `start`: a dry run can never be resumed into a fix or a
-push. To run the same PR for real, `stop` it and `start` again (the worktree is reused); until then a
+push. To run the same PR for real, `stop` it and `start` again; until then a
 `start` in the other mode is refused with `mode_conflict`. The three
 `publication` switches in the config (`post_reviews`, `post_author_responses`, `push_verified_fixes`)
 are honoured at the point of each effect. Every agent prompt includes `review_loop/prompts/posted-text.md`, the
@@ -115,6 +117,61 @@ Agents run with no tokens, no credential helpers (`GIT_CONFIG_GLOBAL` empty, `GI
 The developer's own git configuration is never touched. Everything posted to GitHub and every
 commit message passes through the attribution filter; the author's desktop session is forked, never
 appended to, and `start --author-session` is refused when the author agent cannot fork one.
+
+### When a run ends
+
+When a run completes, fails or is stopped, review-loop removes its worktree, unless the worktree may be
+the only place some work exists:
+
+| The worktree holds | What happens |
+|---|---|
+| no edits, and a commit the pull request has | it is removed |
+| the loop's own fix, cut short before its push | the fix is saved as a patch in the run directory, and the worktree is removed |
+| anything else, such as your edits, another branch, or verified commits with `push_verified_fixes` off | it is kept |
+
+The last lines of the run say which, and why a worktree was kept. `show <run-id>` repeats it. Files git
+ignores, such as `vendor/` or a local `.env`, are deleted with the worktree without being looked at. To
+use a saved patch, run `git apply <patch>` on the pull request's branch.
+
+A worktree also stays when git cannot tell whether something in it changed: when it has an initialised
+submodule, another clone that git does not ignore, or files marked `--skip-worktree` or
+`--assume-unchanged`. If your prepare command initialises submodules, that is every worktree, and you
+remove them yourself as shown below. One you locked with `git worktree lock` stays too.
+
+The Claude Code transcripts of the run's sessions are deleted together with the worktree, for good. So is
+the test database, if you register a teardown command for it. Prompts, agent outputs, logs and the
+report stay in `runs/<run-id>/`.
+
+A paused run keeps everything, because `resume` continues in its worktree. An `--inspect-only` run ends
+paused, so `stop` it once you have read its review.
+
+`review-loop clean` applies the same rules to every pull request the loop has worked on, in all
+registered repositories. It also stops an unfinished run whose pull request has closed, then cleans up
+after it. Run it once you have pushed or discarded what kept a worktree. `clean --dry-run` lists what
+would be removed and what would be kept, and changes nothing. It cannot foresee a teardown command that
+fails.
+
+The teardown command goes beside the prepare command in `config.toml`:
+
+```toml
+[repositories.webapp.workspace]
+prepare = [["bash", ".claude/worktree-setup.sh"]]
+teardown = [["bash", "/home/dev/.review-loop/drop-test-database.sh"]]
+env = { DB_DATABASE = "app_test_{pr}" }
+```
+
+It runs in the worktree just before the worktree is removed, with the environment the prepare command
+gets, so this script can read the database name from `DB_DATABASE`. If it fails, the worktree is kept, the log
+is in the run directory, and the next `clean` tries again. So it has to succeed when there is nothing
+left to drop. When the script is a file in the repository, it runs only if the worktree's copy matches
+the base branch's; otherwise the worktree is kept. If someone changes a file while the command runs, the
+worktree is kept without its database, and the reason ends with `its teardown has already run`.
+
+To throw a kept worktree away, run `git worktree remove --force <path>` in your checkout. That skips the
+teardown command, so drop the database yourself.
+
+review-loop never removes the `review-loop/pr-<n>` branches, Codex's session files, or a Claude
+transcript that no run recorded, which may be a session of your own.
 
 ## Agents
 
