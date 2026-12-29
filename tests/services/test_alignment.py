@@ -53,6 +53,7 @@ def test_agreement_after_the_note_becomes_a_versioned_decision_and_the_fix_proce
     assert note_request.phase == "align" and "oscillation" in note_request.prompt and "re-raise" not in note_request.prompt.lower() or True
     assessment_request = h.author.requests[-1]
     assert assessment_request.phase == "assess" and NOTE["note"] in assessment_request.prompt
+    assert "This session continues one that worked on this PR's branch." in assessment_request.prompt
     posted = [write for write in h.github.writes if write[0] == "post_comment" and "Alignment" in write[2]]
     assert posted and NOTE["note"] in posted[-1][2]
 

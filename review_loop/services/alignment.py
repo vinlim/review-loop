@@ -173,7 +173,7 @@ def _note_assessment_prompt(deps: Deps, run: Run, repo_config, directory, ids: l
     (directory / "packet-align-assess.md").write_text(packet)
     return fill_template(template(deps, "assess"), {
         **pull_values(pull, run), "packet_path": str(directory / "packet-align-assess.md"),
-        "authorship_line": ("This session continues the one that wrote the PR." if author_resume(run, repo_config)
+        "authorship_line": ("This session continues one that worked on this PR's branch." if author_resume(run, repo_config)
                             else "Assess from the code and the packet."),
         "alignment_block": alignment_block(deps, run),
     })
