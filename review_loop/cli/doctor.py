@@ -109,7 +109,8 @@ def _state_dir(settings: Settings) -> Check:
 
 def _repository(repo) -> Check:
     missing = []
-    for command in repo.workspace.prepare + repo.verification.required + repo.verification.fallback + repo.verification.format:
+    for command in (repo.workspace.prepare + repo.workspace.teardown + repo.verification.required + repo.verification.fallback
+                    + repo.verification.format):
         for argument in command[:2]:
             if "/" in argument and not (repo.local_path / argument).exists():
                 missing.append(argument)

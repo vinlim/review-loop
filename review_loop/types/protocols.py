@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable, Collection
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Protocol
@@ -42,7 +43,20 @@ class GitClient(Protocol):
 
     def worktree_add(self, repo_path: str, path: str, branch: str, start_point: str) -> None: ...
 
+    # Takes the worktree out of git and moves its folder to `aside`, whole, for the caller to delete. The branch stays.
+    # `unchanged` is asked about the folder on its way there. Raises, with the worktree back in place, when it says no.
+    def worktree_remove(self, repo_path: str, path: str, aside: str, unchanged: Callable[[str], bool]) -> None: ...
+
+    # Puts a worktree back whose removal was killed before that question was answered.
+    def worktree_recover(self, path: str) -> None: ...
+
+    # Whether a person ran `git worktree lock` on it, after which git refuses to remove it.
+    def worktree_locked(self, path: str) -> bool: ...
+
     def is_clean(self, path: str) -> bool: ...
+
+    # Paths in the worktree where a change shows neither in is_clean nor in a tree hash.
+    def blind_spots(self, path: str) -> list[str]: ...
 
     def reset_hard(self, path: str, sha: str) -> None: ...
 
@@ -70,6 +84,12 @@ class GitClient(Protocol):
 
     # The tree `stage_all_and_tree_hash` would write, computed in a scratch index so the worktree's own index is untouched.
     def working_tree_hash(self, path: str) -> str: ...
+
+    # The tree of what is staged now.
+    def staged_tree_hash(self, path: str) -> str: ...
+
+    # Files changed since they were staged in a way `tree`, a hash of the working tree, does not hold.
+    def changes_missing_from(self, path: str, tree: str) -> list[str]: ...
 
     def commit(self, path: str, message: str) -> str: ...
 
@@ -105,6 +125,21 @@ class GitHubGateway(Protocol):
 
 class AgentAdapter(Protocol):
     def run(self, request: PhaseRequest) -> Result[PhaseOutput, AgentError]: ...
+
+
+@dataclass(frozen=True)
+class Transcripts:
+    count: int = 0
+    bytes: int = 0
+
+
+class TranscriptStore(Protocol):
+    """What agent CLIs keep of the sessions that ran in one directory. Only the sessions named are counted or removed: the
+    same directory can hold one a person opened there."""
+
+    def measure(self, cwd: str, session_ids: Collection[str]) -> Transcripts: ...
+
+    def remove(self, cwd: str, session_ids: Collection[str]) -> Transcripts: ...
 
 
 class Notifier(Protocol):

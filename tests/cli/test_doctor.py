@@ -59,6 +59,16 @@ def test_doctor_fails_when_a_registered_prepare_script_is_missing(settings, tmp_
     assert ".claude/worktree-setup.sh" in checks["repository webapp"].detail
 
 
+def test_doctor_fails_when_a_registered_teardown_script_is_missing(settings):
+    repo = settings.repositories["webapp"]
+    workspace = dataclasses.replace(repo.workspace, teardown=[["bash", "/nowhere/drop-databases.sh"]])
+    settings = dataclasses.replace(settings, repositories={"webapp": dataclasses.replace(repo, workspace=workspace)})
+
+    checks = {check.name: check for check in run_doctor(make(), settings, SCHEMAS)}
+
+    assert "/nowhere/drop-databases.sh" in checks["repository webapp"].detail
+
+
 def with_required(settings, required):
     repo = settings.repositories["webapp"]
     return dataclasses.replace(settings, repositories={"webapp": dataclasses.replace(repo, verification=dataclasses.replace(repo.verification, required=required))})

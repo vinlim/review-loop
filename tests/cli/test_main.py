@@ -19,7 +19,7 @@ def container(settings):
     github = FakeGitHub()
     github.add_pull(1004)
     return Container(settings=settings, conn=conn, process=FakeProcessRunner(), git=FakeGit(), github=github,
-                     clock=FakeClock(), versions={"review-loop": "0.1.0"})
+                     clock=FakeClock(), versions={"review-loop": "0.1.0"}, claude_projects=settings.state_dir / "claude-projects")
 
 
 def test_start_then_status_then_show_round_trip_through_the_cli(settings, capsys):

@@ -14,11 +14,12 @@ from review_loop.types.protocols import CompletedRun
 class SubprocessRunner:
     def run(self, argv: list[str], cwd: str, env: dict[str, str], timeout_seconds: int, stdin: str = "",
             stdout_path: str | None = None) -> CompletedRun:
-        """With stdout_path, stdout goes straight to that file as it is produced, so a long run can be watched."""
+        """With stdout_path, stdout goes straight to that file as it is produced, so a long run can be watched. Bytes that are not
+        UTF-8 come back as replacement characters: a command's result must not be lost to how it prints."""
         sink = open(stdout_path, "w") if stdout_path else None
         try:
             process = subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=sink or subprocess.PIPE,
-                                       stderr=subprocess.PIPE, text=True, start_new_session=True)
+                                       stderr=subprocess.PIPE, text=True, errors="replace", start_new_session=True)
         except FileNotFoundError:
             return CompletedRun(list(argv), 127, "", f"not found: {argv[0]}")
         finally:
@@ -40,7 +41,7 @@ class SubprocessRunner:
                 print(warning, file=sys.stderr)
             raise
         if stdout_path:
-            stdout = open(stdout_path).read()
+            stdout = open(stdout_path, errors="replace").read()
         code = process.returncode if process.returncode is not None else -1
         stderr = "\n".join(part for part in (stderr or "", warning) if part)
         return CompletedRun(list(argv), code, stdout or "", stderr, timed_out=timed_out, cleanup_warning=warning)

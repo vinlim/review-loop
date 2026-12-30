@@ -5,7 +5,10 @@ class FakeGit:
         self.merge_bases: dict[tuple[str, str], str] = {}
         self.ancestors: dict[str, set[str]] = {}  # descendant sha -> the shas reachable from it
         self.worktrees: set[str] = set()
+        self.refuse_removal = ""  # git's error, when a removal should fail
         self.clean: dict[str, bool] = {}
+        self.unseen: list[str] = []  # where git would not show a change
+        self.missing: list[str] = []  # changes no tree would hold
         self.changed: list[str] = ["app/X.php"]
         self.diff_text: str = "diff --git a/app/X.php b/app/X.php\n"
         self.log_lines: list[str] = []
@@ -31,7 +34,7 @@ class FakeGit:
 
     def merge_base(self, repo_path: str, one: str, two: str) -> str:
         self._record("merge_base", repo_path, one, two)
-        return self.merge_bases.get((one, two), "m" * 40)
+        return one if one == two else self.merge_bases.get((one, two), "m" * 40)
 
     def is_ancestor(self, path: str, ancestor: str, descendant: str) -> bool:
         self._record("is_ancestor", path, ancestor, descendant)
@@ -49,11 +52,26 @@ class FakeGit:
         self.heads[path] = start_point
         self.branches[path] = branch
 
+    def worktree_remove(self, repo_path: str, path: str, aside: str, unchanged) -> None:
+        self._record("worktree_remove", repo_path, path)
+        if self.refuse_removal:
+            raise RuntimeError(self.refuse_removal)
+        self.worktrees.remove(path)
+
+    def worktree_recover(self, path: str) -> None:
+        pass
+
+    def worktree_locked(self, path: str) -> bool:
+        return False
+
     def current_branch(self, path: str) -> str:
         return self.branches.get(path, "")
 
     def is_clean(self, path: str) -> bool:
         return self.clean.get(path, True)
+
+    def blind_spots(self, path: str) -> list[str]:
+        return list(self.unseen)
 
     def reset_hard(self, path: str, sha: str) -> None:
         self._record("reset_hard", path, sha)
@@ -93,6 +111,12 @@ class FakeGit:
     def working_tree_hash(self, path: str) -> str:
         self._record("working_tree_hash", path)
         return self.working_trees.get(path, "t" * 40)
+
+    def staged_tree_hash(self, path: str) -> str:
+        return self.working_trees.get(path, "t" * 40)
+
+    def changes_missing_from(self, path: str, tree: str) -> list[str]:
+        return list(self.missing)
 
     def stage_all_and_tree_hash(self, path: str) -> str:
         """The same tree `working_tree_hash` reports, as in git, unless a test scripts what staging sees."""

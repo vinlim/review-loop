@@ -99,3 +99,15 @@ def test_every_resume_recipe_detaches_and_the_align_recipe_starts_a_waiter(skill
     align = section(skill, "## 9. Align")
     assert "review-loop resume <run-id> --detach\nreview-loop wait <run-id>" in align
     assert "run_in_background: true" in align
+
+
+def test_clean_is_shown_as_a_dry_run_and_waits_for_the_users_word(skill):
+    """It deletes worktrees and transcripts for good, so an agent must never run it on its own judgment."""
+    recipe = " ".join(item(skill, "## 2. Pick the action", 6).split())
+    assert recipe.index("`clean --dry-run`") < recipe.index("`clean` only when the user says so")
+    assert "for good" in recipe
+
+
+def test_a_kept_worktree_reaches_the_user(skill):
+    reporting = " ".join(section(skill, "## 7. Reporting").split())
+    assert "`worktree kept: <path> (<reason>)`" in reporting

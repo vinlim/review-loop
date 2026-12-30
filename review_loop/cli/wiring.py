@@ -11,6 +11,7 @@ from review_loop.adapters.agents.claude import ClaudeAdapter
 from review_loop.adapters.agents.codex import CodexAdapter
 from review_loop.adapters.agents.opencode import OpencodeAdapter
 from review_loop.adapters.claude_sessions import find_author_session
+from review_loop.adapters.claude_transcripts import ClaudeTranscripts
 from review_loop.adapters.notify.macos import MacNotifier
 from review_loop.adapters.notify.stdout import StdoutNotifier
 from review_loop.cli.container import Container
@@ -33,13 +34,12 @@ def _adapters(box: Container) -> dict[str, object]:
     return adapters
 
 
-def build_deps(box: Container, inspect_only: bool, platform: str = sys.platform, claude_projects_dir: Path | None = None) -> Deps:
-    projects = claude_projects_dir or Path.home() / ".claude" / "projects"
+def build_deps(box: Container, inspect_only: bool, platform: str = sys.platform) -> Deps:
     notifier = MacNotifier(box.process) if platform == "darwin" else StdoutNotifier()
     return Deps(
         settings=box.settings, conn=box.conn, git=box.git, github=box.github, process=box.process, clock=box.clock,
         agents=_adapters(box), prompts_dir=box.prompts_dir, schemas_dir=box.schemas_dir,
         base_env=dict(os.environ), runs_dir=box.settings.state_dir / "runs",
-        find_author_session=lambda agent, branch, local_path="": _desktop_session(projects, agent, branch, local_path),
-        inspect_only=inspect_only, notifier=notifier,
+        find_author_session=lambda agent, branch, local_path="": _desktop_session(box.claude_projects, agent, branch, local_path),
+        transcripts=ClaudeTranscripts(box.claude_projects), inspect_only=inspect_only, notifier=notifier,
     )

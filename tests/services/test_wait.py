@@ -66,3 +66,34 @@ def test_wait_on_an_unknown_run_returns_nothing():
     conn, run = make()
 
     assert wait_for_run(conn, "no-such-run", lock_held=lambda run: True, sleep=lambda seconds: None, on_step=lambda run: None) is None
+
+
+def test_wait_stays_until_the_coordinator_of_a_finished_run_has_cleaned_up_and_let_go():
+    conn, run = make(RunState.COMPLETE)
+    held = iter([True, True, False])
+
+    def clean_up(seconds):
+        run.extra["worktree_cleanup"] = {"status": "removed", "detail": ""}
+        runs_repo.save_run(conn, run)
+
+    final = wait_for_run(conn, run.id, lock_held=lambda run: next(held), sleep=clean_up, on_step=lambda run: None)
+
+    assert final.extra["worktree_cleanup"]["status"] == "removed" and next(held, "spent") == "spent"
+
+
+def test_wait_does_not_hang_on_a_finished_run_whose_lock_never_frees():
+    conn, run = make(RunState.CANCELLED)
+
+    assert wait_for_run(conn, run.id, lock_held=lambda run: True, sleep=lambda seconds: None, on_step=lambda run: None).state == RunState.CANCELLED
+
+
+def test_wait_on_a_finished_run_ignores_the_lock_of_a_newer_run_of_the_same_pull_request():
+    import dataclasses
+
+    conn, run = make(RunState.COMPLETE)
+    runs_repo.create_run(conn, dataclasses.replace(run, id="webapp-1004-y", state=RunState.REVIEWING))
+    slept = []
+
+    final = wait_for_run(conn, run.id, lock_held=lambda run: True, sleep=slept.append, on_step=lambda run: None)
+
+    assert final.state == RunState.COMPLETE and slept == []

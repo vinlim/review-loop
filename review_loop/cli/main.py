@@ -12,7 +12,7 @@ from pathlib import Path
 from review_loop.cli.container import Container, build_container, claim_claude_oauth_token, default_home
 from review_loop.cli.doctor import run_doctor
 from review_loop.cli.register import append_registration, registration_toml
-from review_loop.cli.render import render_show, render_status
+from review_loop.cli.render import render_show, render_status, sweep_lines, sweep_total, worktree_line
 from review_loop.config.settings import ConfigError
 from review_loop.repositories import runs as runs_repo
 from review_loop.services import run_control
@@ -119,6 +119,9 @@ def _add_state_commands(commands) -> None:
     backup = commands.add_parser("backup", help="archive the state directory")
     backup.add_argument("--to", default="")
     backup.set_defaults(handler=command_backup)
+    clean = commands.add_parser("clean", help="remove the worktrees and transcripts that finished runs left behind")
+    clean.add_argument("--dry-run", action="store_true", help="say what would be removed and kept; change nothing")
+    clean.set_defaults(handler=command_clean)
     restore = commands.add_parser("restore", help="unpack an archive into an empty state directory")
     restore.add_argument("archive")
     restore.add_argument("--to", default="")
@@ -165,6 +168,7 @@ def command_start(args, box: Container) -> int:
     except AlreadyLocked as error:
         print(str(error), file=sys.stderr)
         return 3
+    run = None
     try:
         result = start_run(args.url, settings=box.settings, conn=box.conn, github=box.github, git=box.git, clock=box.clock,
                            versions=box.versions, author_session=args.author_session, inspect_only=args.inspect_only)
@@ -180,7 +184,7 @@ def command_start(args, box: Container) -> int:
         if not args.detach:
             return _drive(box, run, lock)
     finally:
-        lock.release()
+        _let_go(box, run, lock)
     return _detach(box, run)
 
 
@@ -196,7 +200,8 @@ def _preflight(box: Container, run) -> bool:
     if not failed:
         return False
     run.extra["preflight_failure"] = failed
-    _report_final(box, run_control.pause(box.conn, run, PauseReason.AGENT_UNAVAILABLE, box.clock))
+    paused = run_control.pause(box.conn, run, PauseReason.AGENT_UNAVAILABLE, box.clock)
+    _report_final(box, _clean_up_if_finished(box, paused))  # finished when someone stopped it during the probe
     return True
 
 
@@ -221,12 +226,13 @@ def command_drive(args, box: Container) -> int:
         if run.state not in WORKING_STATES:
             hint = f"; resume it with `review-loop resume {run.id}`" if run.state.value == "paused" else ""
             print(f"run {run.id} is {run.state.value}, not in a working state{hint}", file=sys.stderr)
+            _print_worktree_line(_clean_up_if_finished(box, run))  # a stop leaves the cleanup to whoever holds the lock next
             return 2
         if not args.no_preflight and _preflight(box, run):
             return 1
         return _drive(box, run, lock)
     finally:
-        lock.release()
+        _let_go(box, run, lock)
 
 
 def _claim(box: Container, run_id: str) -> Result[tuple, int]:
@@ -242,6 +248,25 @@ def _claim(box: Container, run_id: str) -> Result[tuple, int]:
         print(f"{error}; a coordinator is driving run {run.id}, follow it with `review-loop wait {run.id}`", file=sys.stderr)
         return Err(3)
     return Ok((runs_repo.get_run(box.conn, run_id), lock))
+
+
+def _let_go(box: Container, run, lock: RunLock) -> None:
+    """Release the lock, then look once more: a stop that found it taken left the cleanup to this process, and one that comes
+    after the release takes the lock itself. A cleanup that failed or was interrupted here is not started again."""
+    lock.release()
+    if run is None or run.id in box.cleanups_tried:
+        return
+    current = runs_repo.get_run(box.conn, run.id)
+    if current.state not in runs_repo.TERMINAL_STATES or "worktree_cleanup" in current.extra:
+        return
+    try:
+        lock.acquire()
+    except AlreadyLocked:
+        return
+    try:
+        _print_worktree_line(_clean_up_if_finished(box, current))
+    finally:
+        lock.release()
 
 
 def _refusal_line(box: Container, repo_name: str, pr_number: int, refusal, inspect_only: bool) -> str:
@@ -342,7 +367,7 @@ def command_resume(args, box: Container) -> int:
         if not args.detach:
             return _drive(box, result.value, lock)
     finally:
-        lock.release()
+        _let_go(box, run, lock)
     return _detach(box, result.value)
 
 
@@ -354,12 +379,22 @@ def command_stop(args, box: Container) -> int:
     if not result.ok:
         print(f"run {run.id} is {result.error.state.value}; a finished run cannot be stopped", file=sys.stderr)
         return 2
-    print(f"stopped {run.id}; the worktree and records are kept")
+    print(f"stopped {run.id}; its records are kept")
+    lock = _lock(box, run)
+    try:
+        lock.acquire()
+    except AlreadyLocked:
+        print(f"its coordinator is still finishing a phase and cleans up after it; follow it with `review-loop wait {run.id}`")
+        return 0
+    try:
+        _print_worktree_line(_clean_up_if_finished(box, run))
+    finally:
+        lock.release()
     return 0
 
 
 def _drive(box: Container, run, lock: RunLock) -> int:
-    """Run the loop on a run this process has claimed; `lock` is held by the caller for the whole drive."""
+    """Run the loop on a run this process has claimed; `lock` is held by the caller for the whole drive, cleanup included."""
     from review_loop.cli.wiring import build_deps
     from review_loop.services.run_coordinator import run_loop
 
@@ -367,7 +402,23 @@ def _drive(box: Container, run, lock: RunLock) -> int:
         final = run_loop(build_deps(box, inspect_only=run.mode() == "inspect"), run, on_step=_print_transition)
     except Exception:  # noqa: BLE001 - a crash of any kind must leave a resumable, explained run behind
         final = _pause_after_crash(box, run)
-    return _report_final(box, final)
+    return _report_final(box, _clean_up_if_finished(box, final))
+
+
+def _clean_up_if_finished(box: Container, run):
+    """The run as it stands, its worktree given back once it is finished; a paused run keeps it for the resume. The caller
+    holds the lock, so no other run is using the worktree."""
+    from review_loop.cli.wiring import build_deps
+    from review_loop.services.cleanup import clean_up
+
+    current = runs_repo.get_run(box.conn, run.id) or run
+    if current.state in runs_repo.TERMINAL_STATES:
+        box.cleanups_tried.add(run.id)
+        try:
+            clean_up(build_deps(box, inspect_only=current.mode() == "inspect"), current)
+        except Exception as error:  # noqa: BLE001 - the run is over, and how it ended still has to be reported
+            print(f"cleaning up after run {current.id} failed ({error!r}); `review-loop clean` tries again", file=sys.stderr)
+    return current
 
 
 def _pause_after_crash(box: Container, run):
@@ -379,13 +430,21 @@ def _pause_after_crash(box: Container, run):
 
 
 def _report_final(box: Container, final) -> int:
-    """The closing line of a drive or a wait: the state the run is in, and 0 only for a complete run."""
+    """Where the worktree of a finished run went, then the closing line of a drive or a wait: the state the run is in, and 0
+    only for a complete run."""
+    _print_worktree_line(final)
     state = final.state.value + (f" ({final.pause_reason.value})" if final.pause_reason else "")
     if _unattended(box, final):
         state += " (no coordinator)"
     outcome = f", outcome {final.outcome.value}" if final.outcome else ""
     print(f"run {final.id}: {state}{outcome}; artifacts under {box.settings.state_dir / 'runs' / final.id}")
     return 0 if final.state.value in ("complete",) else 1
+
+
+def _print_worktree_line(run) -> None:
+    line = worktree_line(run)
+    if line:
+        print(line)
 
 
 def _print_transition(run) -> None:
@@ -428,6 +487,19 @@ def command_backup(args, box: Container) -> int:
 
     archive = backup_state(box.settings.state_dir, Path(args.to) if args.to else box.settings.state_dir.parent / "review-loop-backups", conn=box.conn)
     print(f"archived {box.settings.state_dir} to {archive}")
+    return 0
+
+
+def command_clean(args, box: Container) -> int:
+    from review_loop.cli.wiring import build_deps
+    from review_loop.services.sweep import sweep
+
+    results = []
+    for result in sweep(build_deps(box, inspect_only=False), dry_run=args.dry_run):
+        results.append(result)
+        for line in sweep_lines(result, args.dry_run):
+            print(line, flush=True)
+    print(sweep_total(results, args.dry_run))
     return 0
 
 

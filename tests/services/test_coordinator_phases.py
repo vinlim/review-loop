@@ -18,6 +18,7 @@ from tests.fakes.clock import FakeClock
 from tests.fakes.git import FakeGit
 from tests.fakes.github import FakeGitHub
 from tests.fakes.process import FakeProcessRunner
+from tests.fakes.transcripts import FakeTranscripts
 
 ROOT = Path(__file__).resolve().parents[2]
 URL = "https://github.com/acme/webapp/pull/1004"
@@ -44,7 +45,7 @@ class Harness:
                          clock=self.clock, agents={"codex": self.reviewer, "claude": self.author}, prompts_dir=ROOT / "review_loop" / "prompts",
                          schemas_dir=ROOT / "review_loop" / "schemas", base_env={"PATH": "/usr/bin"}, runs_dir=tmp_path / "runs",
                          find_author_session=lambda *asked: "desktop-session" if asked == ("claude", "claude/change", str(settings.repositories["webapp"].local_path)) else "",
-                         inspect_only=inspect_only)
+                         transcripts=FakeTranscripts(), inspect_only=inspect_only)
         self.run = start_run(URL, settings=settings, conn=self.conn, github=self.github, git=self.git, clock=self.clock, versions={},
                              inspect_only=inspect_only).value
         self.git.on_push = lambda branch, sha: self.github.move_head(1004, sha)

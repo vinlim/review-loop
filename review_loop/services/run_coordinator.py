@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from pathlib import Path
-
 from review_loop.engine.assessment import validate_dispositions, validate_review_coverage
 from review_loop.engine.completion import decide_after_review
 from review_loop.engine.discussion import Role, digest, make_marker, render_discussion
@@ -20,9 +18,10 @@ from review_loop.repositories import inbox as inbox_repo
 from review_loop.repositories import outbox as outbox_repo
 from review_loop.services.completion_phase import complete_run
 from review_loop.services.phase_support import (
-    ASSESS_ACTIONS_TEXT, REVIEW_ACTIONS_TEXT, Deps, adopt_head, alignment_block, apply_events, author_resume, decisions, events_by_finding,
-    externally_controlled, finish, inspect_only, instruction_files, keep_author_session, now, pass_dir, pause, publisher, pull_values, ref,
-    repo, request, run_agent, save, template, transaction, trusted_logins, verification_lines,
+    ASSESS_ACTIONS_TEXT, REVIEW_ACTIONS_TEXT, Deps, adopt_head, alignment_block, apply_events, author_resume, decisions,
+    discarded_patch_path, events_by_finding, externally_controlled, finish, inspect_only, instruction_files, keep_author_session,
+    next_log_path, now, pass_dir, pause, publisher, pull_values, record_discarded, ref, repo, request, run_agent, save, template,
+    transaction, trusted_logins, verification_lines,
 )
 from review_loop.services.workspace import registered_script_files
 from review_loop.repositories import runs as runs_repo
@@ -82,10 +81,10 @@ def phase_prepare(deps: Deps, run: Run) -> Run:
     if set(changed) & registered_script_files(repo_config):
         run.extra["scripts_changed"] = sorted(set(changed) & registered_script_files(repo_config))
         return pause(deps, run, PauseReason.SCRIPTS_CHANGED)
-    log_path = _prepare_log_path(deps, run)
+    log_path = next_log_path(deps, run, "prepare")
     ready = prepare_workspace(run, repo_config, git=deps.git, process=deps.process, state_dir=deps.settings.state_dir,
                               base_env=deps.base_env, changed_paths=changed, log_path=log_path, loop_tree=run.extra.get("loop_tree", ""),
-                              discarded_patch_path=_discarded_patch_path(deps, run), on_discard=lambda path: _record_discarded(deps, run, path),
+                              discarded_patch_path=discarded_patch_path(deps, run), on_discard=lambda path: record_discarded(deps, run, path),
                               own_heads=own_heads)
     if not ready.ok:
         if ready.error == WorkspaceProblem.PREPARE_FAILED:
@@ -108,29 +107,6 @@ def _own_heads(run: Run) -> set[str]:
     heads = {run.head_sha, run.extra.get("remote_head", "")}
     heads |= {value for key, value in run.extra.items() if key.startswith(("candidate_commit_pass_", "fix_commit_pass_"))}
     return {head for head in heads if head}
-
-
-def _discarded_patch_path(deps: Deps, run: Run) -> Path:
-    """A name no patch on disk holds, so a discard never overwrites an earlier one, even one whose receipt was lost."""
-    directory = deps.runs_dir / run.id
-    number = 1
-    while (directory / f"discarded-fix-{number}.patch").exists():
-        number += 1
-    return directory / f"discarded-fix-{number}.patch"
-
-
-def _record_discarded(deps: Deps, run: Run, path: str) -> None:
-    """Written as progress before the worktree is reset, so a prepare command that fails afterwards cannot lose it."""
-    run.extra["discarded_fix_patches"] = run.extra.get("discarded_fix_patches", []) + [path]
-    run.updated_at = now(deps)
-    runs_repo.save_run_keeping_control(deps.conn, run)
-
-
-def _prepare_log_path(deps: Deps, run: Run) -> Path:
-    """Preparation belongs to no pass and a resume can repeat it, so its logs are numbered at run level."""
-    directory = deps.runs_dir / run.id
-    directory.mkdir(parents=True, exist_ok=True)
-    return directory / f"prepare-{len(list(directory.glob('prepare-*.log'))) + 1}.log"
 
 
 # --- phase B and F: review and rereview ------------------------------------------------------------

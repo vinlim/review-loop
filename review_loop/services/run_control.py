@@ -1,4 +1,4 @@
-"""Pause keeps a run resumable at the state it left; stop ends it and keeps everything on disk."""
+"""Pause keeps a run resumable at the state it left; stop ends it. Neither touches the worktree: what drives the run cleans up."""
 
 from __future__ import annotations
 
